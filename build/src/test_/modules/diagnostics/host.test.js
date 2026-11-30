@@ -146,7 +146,7 @@ describe("Module: diagnostics/host", () => {
       "[Wed Oct 14 09:58:35 2026] e1000e: eno1 NIC Link is Up 1000 Mbps Full Duplex"
     ].join("\n");
     const { host } = parseHostOutput(boot, now);
-    expect(host.dmesg).to.deep.equal({ oom: [], hardware: [], network: [] });
+    expect(host.dmesg).to.deep.equal({ oom: [], hardware: [], network: [], nic: [] });
   });
 
   it("critical temperature and thermal shutdown are hardware faults", () => {
@@ -160,6 +160,158 @@ describe("Module: diagnostics/host", () => {
     const { host } = parseHostOutput(out, now);
     expect(host.dmesg.hardware).to.have.length(1);
     expect(host.dmesg.hardware[0]).to.include("critical temperature");
+  });
+
+  // Captured from the test box (Debian 11, systemd 247) with the host script,
+  // trimmed: the boot before ended with a reboot from the terminal
+  const PREV_CLEAN = [
+    "### prevstart",
+    "2026-10-05T09:16:08+0200 AVADO kernel: Linux version 5.10.0-18-amd64 (debian-kernel@lists.debian.org) (gcc-10 (Debian 10.2.1-6) 10.2.1 20210110, GNU ld (GNU Binutils for Debian) 2.35.2) #1 SMP Debian 5.10.140-1 (2022-09-02)",
+    "### prevend",
+    "2026-10-20T22:34:36+0200 AVADO systemd-shutdown[1]: Syncing filesystems and block devices.",
+    "2026-10-20T22:34:36+0200 AVADO systemd-shutdown[1]: Sending SIGTERM to remaining processes...",
+    "2026-10-20T22:34:36+0200 AVADO systemd-journald[361]: Journal stopped",
+    "### prevkernel",
+    "2026-10-20T04:43:19+0200 AVADO kernel: traps: zerotier-one[1770838] general protection fault ip:7f00a69b3ad3 sp:7f00a61ba788 error:0 in ld-musl-x86_64.so.1[7f00a6982000+57000]",
+    "2026-10-20T22:34:34+0200 AVADO kernel: device veth986d113 left promiscuous mode",
+    "2026-10-20T22:34:34+0200 AVADO kernel: br-27250cd47b76: port 7(veth986d113) entered disabled state",
+    "2026-10-20T22:34:36+0200 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Down",
+    "2026-10-20T22:34:36+0200 AVADO systemd-shutdown[1]: Syncing filesystems and block devices.",
+    "2026-10-20T22:34:36+0200 AVADO systemd-shutdown[1]: Sending SIGTERM to remaining processes...",
+    "### crashdumps",
+    "### crashlast",
+    "### end"
+  ].join("\n");
+
+  it("the boot before: a proper shutdown, its link going down while it shut down is no fault", () => {
+    const { host } = parseHostOutput(PREV_CLEAN, now);
+    expect(host.previousBoot).to.deep.equal({
+      startedAt: "2026-10-05T07:16:08.000Z",
+      endedAt: "2026-10-20T20:34:36.000Z",
+      cleanShutdown: true,
+      oom: [],
+      hardware: [],
+      network: [],
+      nic: [],
+      // a program that crashed (zerotier-one) is not a kernel crash
+      crash: [],
+      lastLines: [
+        "2026-10-20T04:43:19+0200 AVADO kernel: traps: zerotier-one[1770838] general protection fault ip:7f00a69b3ad3 sp:7f00a61ba788 error:0 in ld-musl-x86_64.so.1[7f00a6982000+57000]",
+        "2026-10-20T22:34:36+0200 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Down",
+        "2026-10-20T22:34:36+0200 AVADO systemd-shutdown[1]: Syncing filesystems and block devices.",
+        "2026-10-20T22:34:36+0200 AVADO systemd-shutdown[1]: Sending SIGTERM to remaining processes..."
+      ]
+    });
+    expect(host.crashDumps).to.equal(null);
+  });
+
+  it("the boot before: no proper shutdown (captured from the test box: power cut)", () => {
+    const out = [
+      "### prevstart",
+      "2026-09-24T09:29:48+0200 AVADO kernel: Linux version 5.10.0-18-amd64 (debian-kernel@lists.debian.org) #1 SMP Debian 5.10.140-1 (2022-09-02)",
+      "### prevend",
+      "2026-10-05T09:17:03+0200 AVADO sudo[3876414]: pam_unix(sudo:session): session closed for user root",
+      "2026-10-05T09:17:08+0200 AVADO sudo[3876427]:    avado : PWD=/home/avado ; USER=root ; COMMAND=/usr/bin/grep -qiE checkpoint /dev/fd/63",
+      "### prevkernel",
+      "2026-10-04T14:18:46+0200 AVADO kernel: br-27250cd47b76: port 9(veth07b1a67) entered forwarding state",
+      "2026-10-04T14:18:47+0200 AVADO kernel: eth0: renamed from veth115dfb7",
+      "2026-10-04T14:18:47+0200 AVADO kernel: IPv6: ADDRCONF(NETDEV_CHANGE): veth07b1a67: link becomes ready"
+    ].join("\n");
+    const { host } = parseHostOutput(out, now);
+    expect(host.previousBoot.cleanShutdown).to.equal(false);
+    expect(host.previousBoot.startedAt).to.equal("2026-09-24T07:29:48.000Z");
+    expect(host.previousBoot.endedAt).to.equal("2026-10-05T07:17:08.000Z");
+    // Docker's interfaces only: nothing to show
+    expect(host.previousBoot.lastLines).to.deep.equal([]);
+  });
+
+  it("the boot before: a crash, a frozen network card and a flapping link before it stopped", () => {
+    const out = [
+      "### prevstart",
+      "2026-11-30T05:14:00+02:00 AVADO kernel: Linux version 6.1.0-26-amd64",
+      "### prevend",
+      "2026-11-30T07:59:58+02:00 AVADO kernel: INFO: task kworker/3:1:123 blocked for more than 120 seconds.",
+      "### prevkernel",
+      // links coming up while it booted
+      "2026-11-30T05:14:20+02:00 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Up - 1Gbps/Full",
+      "2026-11-30T07:40:00+02:00 AVADO kernel: NETDEV WATCHDOG: enp2s0 (r8169): transmit queue 0 timed out",
+      "2026-11-30T07:40:01+02:00 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Down",
+      "2026-11-30T07:40:05+02:00 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Up - 1Gbps/Full",
+      "2026-11-30T07:50:00+02:00 AVADO kernel: java invoked oom-killer: gfp_mask=0x140cca(GFP_HIGHUSER_MOVABLE|__GFP_COMP), order=0, oom_score_adj=0",
+      "2026-11-30T07:55:00+02:00 AVADO kernel: watchdog: BUG: soft lockup - CPU#2 stuck for 22s! [java:4242]",
+      "2026-11-30T07:59:58+02:00 AVADO kernel: INFO: task kworker/3:1:123 blocked for more than 120 seconds.",
+      // no proper shutdown: a link going down at the end counts
+      "2026-11-30T07:59:58+02:00 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Down"
+    ].join("\n");
+    const { host } = parseHostOutput(out, now);
+    const p = host.previousBoot;
+    expect(p.cleanShutdown).to.equal(false);
+    // systemd 250 and newer: "+02:00"
+    expect(p.startedAt).to.equal("2026-11-30T03:14:00.000Z");
+    expect(p.endedAt).to.equal("2026-11-30T05:59:58.000Z");
+    expect(p.nic).to.deep.equal(["2026-11-30T07:40:00+02:00 AVADO kernel: NETDEV WATCHDOG: enp2s0 (r8169): transmit queue 0 timed out"]);
+    expect(p.network).to.have.length(4);
+    expect(p.network[0]).to.include("NETDEV WATCHDOG");
+    expect(p.network[3]).to.include("07:59:58+02:00 AVADO kernel: r8169 0000:02:00.0 enp2s0: Link is Down");
+    expect(p.oom).to.have.length(1);
+    expect(p.crash).to.deep.equal([
+      "2026-11-30T07:55:00+02:00 AVADO kernel: watchdog: BUG: soft lockup - CPU#2 stuck for 22s! [java:4242]",
+      "2026-11-30T07:59:58+02:00 AVADO kernel: INFO: task kworker/3:1:123 blocked for more than 120 seconds."
+    ]);
+    expect(p.lastLines).to.have.length(8);
+  });
+
+  it("the boot before: its last 15 kernel lines", () => {
+    const kernel = Array.from({ length: 20 }, (_, i) => `2026-11-30T07:${String(i + 10).padStart(2, "0")}:00+0200 AVADO kernel: line ${i}`);
+    const out = ["### prevend", "2026-11-30T07:59:00+0200 AVADO systemd-journald[361]: Journal stopped", "### prevkernel", ...kernel].join("\n");
+    const { host } = parseHostOutput(out, now);
+    expect(host.previousBoot.lastLines).to.have.length(15);
+    expect(host.previousBoot.lastLines[14]).to.include("line 19");
+    // no start line: no boot-time filter, and no crash
+    expect(host.previousBoot.startedAt).to.equal(null);
+    expect(host.previousBoot.crash).to.deep.equal([]);
+  });
+
+  it("no earlier boot in the journal, no crash dumps: null", () => {
+    const { host } = parseHostOutput(SAMPLE, now);
+    expect(host.previousBoot).to.equal(null);
+    expect(host.crashDumps).to.equal(null);
+  });
+
+  it("the saved crash dumps and the crash lines of the newest", () => {
+    const out = [
+      "### uptime",
+      "100.00 50.00",
+      "### crashdumps",
+      "1732460000 /var/lib/systemd/pstore/173246000000001/dmesg-efi-173246000001001",
+      "1764470000 /sys/fs/pstore/dmesg-efi-176447000001001",
+      " /sys/fs/pstore/dmesg-efi-176447000002001",
+      "### crashlast",
+      "Panic#1 Part1",
+      "<0>[ 9000.123456] Kernel panic - not syncing: Fatal exception in interrupt",
+      "<4>[ 9000.100000] RIP: 0010:net_rx_action+0x29f/0x3c0",
+      "### end"
+    ].join("\n");
+    const { host } = parseHostOutput(out, now);
+    expect(host.crashDumps).to.deep.equal({
+      files: [
+        { savedAt: "2024-11-24T14:53:20.000Z", file: "/var/lib/systemd/pstore/173246000000001/dmesg-efi-173246000001001" },
+        { savedAt: "2025-11-30T02:33:20.000Z", file: "/sys/fs/pstore/dmesg-efi-176447000001001" },
+        // stat failed: no time
+        { savedAt: null, file: "/sys/fs/pstore/dmesg-efi-176447000002001" }
+      ],
+      lastLines: [
+        "Panic#1 Part1",
+        "<0>[ 9000.123456] Kernel panic - not syncing: Fatal exception in interrupt",
+        "<4>[ 9000.100000] RIP: 0010:net_rx_action+0x29f/0x3c0"
+      ]
+    });
+  });
+
+  it("a frozen network card in this boot's kernel log", () => {
+    const out = SAMPLE.replace("### end", "[Wed Oct 14 10:50:00 2026] NETDEV WATCHDOG: enp2s0 (r8169): transmit queue 0 timed out\n### end");
+    const { host } = parseHostOutput(out, now);
+    expect(host.dmesg.nic).to.deep.equal(["[Wed Oct 14 10:50:00 2026] NETDEV WATCHDOG: enp2s0 (r8169): transmit queue 0 timed out"]);
   });
 
   it("parses the interfaces without docker's, and the default route with the lowest metric", () => {
@@ -201,7 +353,7 @@ describe("Module: diagnostics/host", () => {
       "run", "--rm", "--name", "dappmanager-diag-host", "--privileged", "--net=host", "--pid=host", "-v", "/:/host", "busybox", "chroot", "/host", "sh"
     ]);
     expect(args[14]).to.equal(HOST_SCRIPT);
-    for (const s of ["uptime", "tz", "loadavg", "meminfo", "os", "kernel", "df", "links", "addrs", "routes", "netstate", "hwmon", "dmesg"]) {
+    for (const s of ["uptime", "tz", "loadavg", "meminfo", "os", "kernel", "df", "links", "addrs", "routes", "netstate", "hwmon", "dmesg", "prevstart", "prevend", "prevkernel", "crashdumps", "crashlast"]) {
       // on its own line even after a file without a final newline
       expect(HOST_SCRIPT).to.include(`echo; echo '### ${s}'`);
     }
