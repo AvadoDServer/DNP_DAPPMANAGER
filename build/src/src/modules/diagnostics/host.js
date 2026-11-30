@@ -5,7 +5,8 @@ const { scrub } = require("./scrub");
  * The box itself (uptime, memory, disk, temperatures, kernel log) and its
  * network interfaces, read in ONE privileged busybox run that chroots into
  * the host, the pattern rebootHost and getInternalIp use. Read-only: the
- * script only reads /proc, /sys and /etc and runs date, df, ip and dmesg.
+ * script only reads /proc, /sys, /etc and the saved crash dumps and runs
+ * date, df, ip, dmesg and journalctl.
  *
  * Each section starts with a "### <name>" line (after an empty line, as a
  * file such as /etc/os-release may not end with a newline); parseHostOutput
@@ -18,6 +19,11 @@ const { scrub } = require("./scrub");
 
 let HOST_TIMEOUT = 10 * 1000;
 const HOST_CONTAINER = "dappmanager-diag-host";
+
+// The lines of a saved crash dump that say what happened (an EFI dump part
+// starts with "Panic#2 Part1" or "Oops#1 Part1"). grep -E, in single quotes.
+const CRASH_DUMP_LINES =
+  "Panic#|Oops#|Kernel panic|BUG:|Oops:|RIP:|general protection|watchdog|Hardware Error|Machine check|NMI";
 
 const HOST_SCRIPT = [
   "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -39,6 +45,18 @@ const HOST_SCRIPT = [
   // interface is down: empty)
   "echo; echo '### netstate'; for n in /sys/class/net/*; do b=${n##*/}; w=-; [ -d \"$n/wireless\" ] && w=wireless; echo \"$b $(r $n/operstate) $(r $n/carrier) $w\"; done",
   "echo; echo '### df'; $T df -kP /",
+  // The boot before this one, from the persistent journal (AVADO OS keeps
+  // it): when it started, its last lines (a proper shutdown ends with
+  // "Journal stopped") and its last kernel lines. Empty without a journal
+  // of an earlier boot.
+  "echo; echo '### prevstart'; { $T journalctl -b -1 -q -o short-iso --no-pager 2>/dev/null; } | head -n 1",
+  "echo; echo '### prevend'; $T journalctl -b -1 -q -o short-iso --no-pager -n 3 2>/dev/null",
+  "echo; echo '### prevkernel'; $T journalctl -k -b -1 -q -o short-iso --no-pager -n 300 2>/dev/null",
+  // Crash dumps the kernel saved (EFI pstore; systemd-pstore moves them to
+  // /var/lib/systemd/pstore at boot): "<mtime> <path>", the newest 5, and the
+  // crash lines of the newest
+  "echo; echo '### crashdumps'; for f in /sys/fs/pstore/* /var/lib/systemd/pstore/*/*; do [ -f \"$f\" ] && echo \"$($T stat -c %Y \"$f\" 2>/dev/null) $f\"; done | sort -n | tail -n 5",
+  `echo; echo '### crashlast'; for f in $(ls -t /sys/fs/pstore/* /var/lib/systemd/pstore/*/* 2>/dev/null | head -n 1); do $T grep -aE '${CRASH_DUMP_LINES}' "$f" | head -n 15; done`,
   // hwmon-name <TAB> label <TAB> millidegrees
   "echo; echo '### hwmon'; for h in /sys/class/hwmon/hwmon*; do [ -d \"$h\" ] || continue; nm=$(r $h/name); for t in $h/temp*_input; do [ -f \"$t\" ] || continue; l=${t%_input}_label; printf '%s\\t%s\\t%s\\n' \"$nm\" \"$(r $l)\" \"$(r $t)\"; done; done",
   "echo; echo '### end'"
@@ -192,10 +210,24 @@ const DMESG = {
   network: /link (is )?(down|up)|carrier|NETDEV WATCHDOG|\bwl\w*.*(disconnect|deauth)/i,
   // An empty SATA port, and Docker's own interfaces that go up and down with
   // every container
-  networkNot: /SATA link|docker|veth|br-/i
+  networkNot: /SATA link|docker|veth|br-/i,
+  // The network card stopped sending: one line is enough to matter
+  // (r8169/most drivers, igc/igb/e1000e)
+  nic: /NETDEV WATCHDOG|transmit queue \d+ timed out|Detected Hardware Unit Hang|Detected Tx Unit Hang|Reset adapter unexpectedly/i,
+  // The kernel crashed or saw a freeze
+  crash: /Kernel panic|\bBUG:|\bOops\b|general protection fault|soft lockup|hard LOCKUP|blocked for more than \d+ seconds|watchdog: BUG/i,
+  // ... but a program that crashed is not the kernel ("traps: zerotier-one[1503]
+  // general protection fault ip:… in ld-musl…", "segfault at")
+  crashNot: /\btraps: |segfault at/,
+  // Docker's interfaces coming and going: not what the box was doing
+  noise: /veth|\bbr-\w+|docker\d|promiscuous mode|entered (blocking|forwarding|disabled) state|IPv6: ADDRCONF/i
 };
 // Every link comes up once while the box boots: not a flapping network
 const BOOT_QUIET_MS = 180 * 1000;
+// ... and goes down once while it shuts down
+const SHUTDOWN_QUIET_MS = 60 * 1000;
+// The journal's last words on a proper shutdown or reboot
+const CLEAN_END = /systemd-journald\[\d+\]: Journal stopped|systemd-shutdown\[1\]:/;
 
 const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
 
@@ -218,16 +250,90 @@ function dmesgTime(line, tz) {
  *   first 3 minutes after boot are left out
  */
 function parseDmesg(ls, { tz = null, bootMs = null } = {}) {
-  const last10 = list => list.slice(-10);
   const afterBoot = l => {
     const t = dmesgTime(l, tz);
     return t === null || bootMs === null || t >= bootMs + BOOT_QUIET_MS;
   };
+  return classifyKernel(ls, afterBoot);
+}
+
+const last10 = list => list.slice(-10);
+
+/**
+ * Kernel lines by kind, the last 10 of each
+ * @param {string[]} ls kernel lines
+ * @param {function} settled false for a line whose link changes are part of
+ *   a boot or a shutdown
+ */
+function classifyKernel(ls, settled) {
   return {
     oom: last10(ls.filter(l => DMESG.oom.test(l))),
     hardware: last10(ls.filter(l => DMESG.hardware.test(l) && !DMESG.hardwareNot.test(l))),
-    network: last10(ls.filter(l => DMESG.network.test(l) && !DMESG.networkNot.test(l) && afterBoot(l)))
+    network: last10(ls.filter(l => DMESG.network.test(l) && !DMESG.networkNot.test(l) && settled(l))),
+    nic: last10(ls.filter(l => DMESG.nic.test(l)))
   };
+}
+
+/**
+ * The time of a `journalctl -o short-iso` line ("2026-10-20T22:34:36+0200
+ * AVADO kernel: …"; systemd 250 and newer write "+02:00") in ms, or null
+ */
+function journalTime(line) {
+  const m = String(line || "").match(/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?([+-]\d\d):?(\d\d)\s/);
+  if (!m) return null;
+  const t = Date.parse(`${m[1]}${m[2]}:${m[3]}`);
+  return Number.isFinite(t) ? t : null;
+}
+
+const isoOrNull = t => (t === null ? null : new Date(t).toISOString());
+
+/**
+ * The boot before this one, from the journal: did it end with a proper
+ * shutdown, and what did the kernel say before it ended. Null when the
+ * journal has no earlier boot.
+ * @returns {object|null} { startedAt, endedAt (its last journal line; after
+ *   a power cut the journal may miss up to its last 5 minutes),
+ *   cleanShutdown (true, false, or null when unknown), oom, hardware,
+ *   network, nic, crash (kernel lines, last 10 each), lastLines (its last 15
+ *   kernel lines without Docker's interface noise) }
+ */
+function parsePreviousBoot(sections) {
+  const end = lines(sections, "prevend");
+  const kernel = lines(sections, "prevkernel");
+  if (!end.length && !kernel.length) return null;
+  const startMs = journalTime(lines(sections, "prevstart")[0]);
+  const endMs = journalTime(end[end.length - 1]) || journalTime(kernel[kernel.length - 1]);
+  const cleanShutdown = end.length ? end.some(l => CLEAN_END.test(l)) : null;
+  const settled = l => {
+    const t = journalTime(l);
+    if (t === null) return true;
+    if (startMs !== null && t < startMs + BOOT_QUIET_MS) return false;
+    return !(cleanShutdown && endMs !== null && t > endMs - SHUTDOWN_QUIET_MS);
+  };
+  return Object.assign(
+    { startedAt: isoOrNull(startMs), endedAt: isoOrNull(endMs), cleanShutdown },
+    classifyKernel(kernel, settled),
+    {
+      crash: last10(kernel.filter(l => DMESG.crash.test(l) && !DMESG.crashNot.test(l))),
+      lastLines: kernel.filter(l => !DMESG.noise.test(l)).slice(-15)
+    }
+  );
+}
+
+/**
+ * Crash dumps the kernel saved: null when there are none
+ * @returns {object|null} { files: [{ savedAt, file }] oldest first, the
+ *   newest 5; lastLines: the crash lines of the newest, up to 15 }
+ */
+function parseCrashDumps(sections) {
+  const files = [];
+  for (const l of lines(sections, "crashdumps")) {
+    const m = l.trim().match(/^(?:(\d+)\s+)?(\/\S+)$/);
+    if (!m) continue;
+    files.push({ savedAt: m[1] ? new Date(Number(m[1]) * 1000).toISOString() : null, file: m[2] });
+  }
+  if (!files.length) return null;
+  return { files, lastLines: lines(sections, "crashlast").slice(0, 15) };
 }
 
 // Private, shared, link-local and loopback ranges; any other IPv4 address on
@@ -343,7 +449,9 @@ function parseHostOutput(out, now = Date.now()) {
       dmesg: parseDmesg(lines(sections, "dmesg"), {
         tz: (lines(sections, "tz")[0] || "").trim() || null,
         bootMs: uptimeSeconds === null ? null : now - uptimeSeconds * 1000
-      })
+      }),
+      previousBoot: parsePreviousBoot(sections),
+      crashDumps: parseCrashDumps(sections)
     }
   );
   return {
