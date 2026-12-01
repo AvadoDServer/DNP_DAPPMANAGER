@@ -6,7 +6,7 @@ const { scrub } = require("./scrub");
  * network interfaces, read in ONE privileged busybox run that chroots into
  * the host, the pattern rebootHost and getInternalIp use. Read-only: the
  * script only reads /proc, /sys, /etc and the saved crash dumps and runs
- * date, df, ip, dmesg and journalctl.
+ * date, df, ip, dmesg, journalctl, lvs and smartctl (read-only: -i -H -A).
  *
  * Each section starts with a "### <name>" line (after an empty line, as a
  * file such as /etc/os-release may not end with a newline); parseHostOutput
@@ -61,6 +61,18 @@ const HOST_SCRIPT = [
   // crash lines of the newest
   "echo; echo '### crashdumps'; for f in /sys/fs/pstore/* /var/lib/systemd/pstore/*/*; do [ -f \"$f\" ] && echo \"$($T stat -c %Y \"$f\" 2>/dev/null) $f\"; done | sort -n | tail -n 5",
   `echo; echo '### crashlast'; for f in $(ls -t /sys/fs/pstore/* /var/lib/systemd/pstore/*/* 2>/dev/null | head -n 1); do $T grep -aE '${CRASH_DUMP_LINES}' "$f" | head -n 15; done`,
+  // NVMe drives: "<controller> <TAB> model <TAB> firmware <TAB> state" from
+  // /sys (state "live" while it works), the power-saving limit (APST, 0 =
+  // off) and each drive's own health record (smartctl, which AVADO OS has
+  // installed since October 2023; "@@ <controller>" then its JSON, or
+  // "@@ <controller> missing"). The serial number is dropped when parsed.
+  "echo; echo '### nvme'; for c in /sys/class/nvme/nvme*; do [ -d \"$c\" ] || continue; printf '%s\\t%s\\t%s\\t%s\\n' \"${c##*/}\" \"$(r $c/model)\" \"$(r $c/firmware_rev)\" \"$(r $c/state)\"; done",
+  "echo; echo '### nvmeapst'; r /sys/module/nvme_core/parameters/default_ps_max_latency_us",
+  "echo; echo '### smart'; for c in /sys/class/nvme/nvme*; do n=${c##*/}; [ -c \"/dev/$n\" ] || continue; command -v smartctl >/dev/null 2>&1 || { echo \"@@ $n missing\"; continue; }; echo \"@@ $n\"; $T smartctl -j -i -H -A \"/dev/$n\" 2>/dev/null; done",
+  // The system disk's layout: AVADO OS puts it on LVM, by default one
+  // volume across both drives (either failing stops the box).
+  // "lv|vg|segtype|devices" per segment
+  "echo; echo '### lvm'; $T lvs --noheadings --separator '|' -o lv_name,vg_name,segtype,devices 2>/dev/null",
   // hwmon-name <TAB> label <TAB> millidegrees
   "echo; echo '### hwmon'; for h in /sys/class/hwmon/hwmon*; do [ -d \"$h\" ] || continue; nm=$(r $h/name); for t in $h/temp*_input; do [ -f \"$t\" ] || continue; l=${t%_input}_label; printf '%s\\t%s\\t%s\\n' \"$nm\" \"$(r $l)\" \"$(r $t)\"; done; done",
   "echo; echo '### end'"
@@ -347,6 +359,106 @@ function parseCrashDumps(sections) {
   return { files, lastLines: lines(sections, "crashlast").slice(0, 15) };
 }
 
+// smartctl's NVMe health record, the parts that say whether the drive is
+// failing. Never the serial number.
+function parseSmartJson(text) {
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch (e) {
+    return { smart: null, smartError: text.trim() ? "unreadable smartctl output" : "smartctl gave no answer" };
+  }
+  const h = j && j.nvme_smart_health_information_log;
+  if (!h || typeof h !== "object") {
+    const messages = ((j && j.smartctl && j.smartctl.messages) || []).map(m => m && m.string).filter(Boolean);
+    return { smart: null, smartError: messages.join("; ") || "no health record" };
+  }
+  const n = v => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  return {
+    smart: {
+      passed: j.smart_status && typeof j.smart_status.passed === "boolean" ? j.smart_status.passed : null,
+      criticalWarning: n(h.critical_warning),
+      temperature: n(h.temperature),
+      availableSpare: n(h.available_spare),
+      spareThreshold: n(h.available_spare_threshold),
+      percentUsed: n(h.percentage_used),
+      mediaErrors: n(h.media_errors),
+      errorLogEntries: n(h.num_err_log_entries),
+      unsafeShutdowns: n(h.unsafe_shutdowns),
+      powerOnHours: n(h.power_on_hours),
+      // a data unit is 1000 blocks of 512 bytes
+      writtenTB: n(h.data_units_written) === null ? null : Math.round((h.data_units_written * 512000) / 1e10) / 100,
+      warningTempMinutes: n(h.warning_temp_time),
+      criticalTempMinutes: n(h.critical_comp_time)
+    },
+    smartError: null,
+    capacityBytes: n(j.nvme_total_capacity) || n(j.user_capacity && j.user_capacity.bytes),
+    model: typeof j.model_name === "string" ? j.model_name : null,
+    firmware: typeof j.firmware_version === "string" ? j.firmware_version : null
+  };
+}
+
+/**
+ * The NVMe drives: what /sys says and each one's health record. null
+ * without any NVMe drive (or when the run was cut short before it).
+ * @returns {object|null} { apstMaxLatencyUs (0 = power saving off), drives:
+ *   [{ name, model, firmware, state, capacityBytes, smart, smartError }] }
+ */
+function parseNvme(sections) {
+  const drives = [];
+  for (const l of lines(sections, "nvme")) {
+    const [name, model, firmware, state] = l.split("\t").map(v => (v || "").trim());
+    if (!/^nvme\d+$/.test(name)) continue;
+    drives.push({ name, model: model || null, firmware: firmware || null, state: state || null, capacityBytes: null, smart: null, smartError: "not read" });
+  }
+  if (!drives.length) return null;
+  const chunks = {};
+  let current = null;
+  for (const l of sections.smart || []) {
+    const m = l.match(/^@@ (nvme\d+)( missing)?\s*$/);
+    if (m) {
+      current = m[1];
+      chunks[current] = m[2] ? null : [];
+      continue;
+    }
+    if (current && chunks[current]) chunks[current].push(l);
+  }
+  for (const d of drives) {
+    if (!(d.name in chunks)) continue;
+    if (chunks[d.name] === null) {
+      d.smartError = "smartctl is not installed";
+      continue;
+    }
+    const r = parseSmartJson(chunks[d.name].join("\n"));
+    d.smart = r.smart;
+    d.smartError = r.smartError;
+    if (r.capacityBytes) d.capacityBytes = r.capacityBytes;
+    if (!d.model && r.model) d.model = r.model;
+    if (!d.firmware && r.firmware) d.firmware = r.firmware;
+  }
+  return { apstMaxLatencyUs: num((lines(sections, "nvmeapst")[0] || "").trim()), drives };
+}
+
+/**
+ * The LVM volumes and the devices under them: [{ lv, vg, segtype, devices }]
+ * ("linear" over two drives: either failing stops the box), or null
+ */
+function parseLvm(ls) {
+  const byLv = new Map();
+  for (const l of ls) {
+    const [lv, vg, segtype, devices] = l.split("|").map(v => (v || "").trim());
+    if (!lv || !vg) continue;
+    const key = `${vg}/${lv}`;
+    const entry = byLv.get(key) || { lv, vg, segtype: segtype || null, devices: [] };
+    for (const d of (devices || "").split(",")) {
+      const dev = d.replace(/\(\d+\)$/, "").trim();
+      if (dev && !entry.devices.includes(dev)) entry.devices.push(dev);
+    }
+    byLv.set(key, entry);
+  }
+  return byLv.size ? [...byLv.values()] : null;
+}
+
 // Private, shared, link-local and loopback ranges; any other IPv4 address on
 // an interface is the box's public address and is not returned
 const PRIVATE_IPV4 = [
@@ -462,7 +574,9 @@ function parseHostOutput(out, now = Date.now()) {
         bootMs: uptimeSeconds === null ? null : now - uptimeSeconds * 1000
       }),
       previousBoot: parsePreviousBoot(sections),
-      crashDumps: parseCrashDumps(sections)
+      crashDumps: parseCrashDumps(sections),
+      nvme: parseNvme(sections),
+      lvm: parseLvm(lines(sections, "lvm"))
     }
   );
   return {

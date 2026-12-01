@@ -301,6 +301,125 @@ describe("Module: diagnostics/host", () => {
     expect(HOST_TIMEOUT).to.equal(15000);
   });
 
+  // smartctl 7.2 -j -i -H -A of an NVMe drive (trimmed; the serial number
+  // is in it and must never come out)
+  const smartJson = (log = {}, extra = {}) =>
+    JSON.stringify(
+      {
+        json_format_version: [1, 0],
+        smartctl: { version: [7, 2], exit_status: 0 },
+        device: { name: "/dev/nvme0", type: "nvme", protocol: "NVMe" },
+        model_name: "Samsung SSD 990 PRO 2TB",
+        serial_number: "S7DNNJ0W123456X",
+        firmware_version: "4B2QJXD7",
+        nvme_total_capacity: 2000398934016,
+        smart_status: { passed: true, nvme: { value: 0 } },
+        nvme_smart_health_information_log: {
+          critical_warning: 0,
+          temperature: 47,
+          available_spare: 100,
+          available_spare_threshold: 10,
+          percentage_used: 3,
+          data_units_read: 123456789,
+          data_units_written: 234567890,
+          power_cycles: 61,
+          power_on_hours: 7311,
+          unsafe_shutdowns: 45,
+          media_errors: 0,
+          num_err_log_entries: 12,
+          warning_temp_time: 0,
+          critical_comp_time: 0,
+          ...log
+        },
+        ...extra
+      },
+      null,
+      2
+    );
+
+  it("NVMe drives: what /sys says, each one's health record, never the serial number", () => {
+    const out = [
+      "### nvme",
+      "nvme0\tSamsung SSD 990 PRO 2TB                 \t4B2QJXD7\tlive",
+      "nvme1\tWD_BLACK SN850X 2000GB\t620311WD\tlive",
+      "### nvmeapst",
+      "100000",
+      "### smart",
+      "@@ nvme0",
+      smartJson(),
+      "@@ nvme1",
+      smartJson(
+        { critical_warning: 4, media_errors: 17, available_spare: 8, percentage_used: 101, critical_comp_time: 12 },
+        { model_name: "WD_BLACK SN850X 2000GB", smart_status: { passed: false, nvme: { value: 4 } } }
+      ),
+      "### lvm",
+      "  root|rootvg|linear|/dev/nvme0n1p3(0)",
+      "  root|rootvg|linear|/dev/nvme1n1(0)",
+      "  swap_1|rootvg|linear|/dev/nvme0n1p3(476000)"
+    ].join("\n");
+    const { host } = parseHostOutput(out, now);
+    expect(JSON.stringify(host)).to.not.include("S7DNNJ0W123456X");
+    expect(host.nvme.apstMaxLatencyUs).to.equal(100000);
+    expect(host.nvme.drives).to.have.length(2);
+    expect(host.nvme.drives[0]).to.deep.equal({
+      name: "nvme0",
+      model: "Samsung SSD 990 PRO 2TB",
+      firmware: "4B2QJXD7",
+      state: "live",
+      capacityBytes: 2000398934016,
+      smart: {
+        passed: true,
+        criticalWarning: 0,
+        temperature: 47,
+        availableSpare: 100,
+        spareThreshold: 10,
+        percentUsed: 3,
+        mediaErrors: 0,
+        errorLogEntries: 12,
+        unsafeShutdowns: 45,
+        powerOnHours: 7311,
+        writtenTB: 120.1,
+        warningTempMinutes: 0,
+        criticalTempMinutes: 0
+      },
+      smartError: null
+    });
+    expect(host.nvme.drives[1].smart).to.include({ passed: false, criticalWarning: 4, mediaErrors: 17, availableSpare: 8, percentUsed: 101, criticalTempMinutes: 12 });
+    expect(host.lvm).to.deep.equal([
+      { lv: "root", vg: "rootvg", segtype: "linear", devices: ["/dev/nvme0n1p3", "/dev/nvme1n1"] },
+      { lv: "swap_1", vg: "rootvg", segtype: "linear", devices: ["/dev/nvme0n1p3"] }
+    ]);
+  });
+
+  it("NVMe drives without smartctl, a drive that stopped, a drive smartctl couldn't read", () => {
+    const out = [
+      "### nvme",
+      "nvme0\tSamsung SSD 980 PRO 2TB\t5B2QGXA7\tlive",
+      "nvme1\tKINGSTON SNV2S2000G\tSBM02103\tdead",
+      "nvme2\tCT2000P3SSD8\tP9CR30A\tlive",
+      "### nvmeapst",
+      "0",
+      "### smart",
+      "@@ nvme0 missing",
+      "@@ nvme1",
+      JSON.stringify({ smartctl: { exit_status: 2, messages: [{ string: "Smartctl open device: /dev/nvme1 failed: No such device", severity: "error" }] } }),
+      "@@ nvme2"
+    ].join("\n");
+    const { host } = parseHostOutput(out, now);
+    const [a, b, c] = host.nvme.drives;
+    expect(host.nvme.apstMaxLatencyUs).to.equal(0);
+    expect(a).to.include({ state: "live", smart: null, smartError: "smartctl is not installed" });
+    expect(b).to.include({ state: "dead", smart: null, smartError: "Smartctl open device: /dev/nvme1 failed: No such device" });
+    expect(c).to.include({ smart: null, smartError: "smartctl gave no answer" });
+    expect(host.lvm).to.equal(null);
+  });
+
+  it("no NVMe drive (or an older run): null", () => {
+    const { host } = parseHostOutput(SAMPLE, now);
+    expect(host.nvme).to.equal(null);
+    expect(host.lvm).to.equal(null);
+  });
+
   it("no earlier boot in the journal, no crash dumps: null", () => {
     const { host } = parseHostOutput(SAMPLE, now);
     expect(host.previousBoot).to.equal(null);
@@ -382,7 +501,7 @@ describe("Module: diagnostics/host", () => {
       "run", "--rm", "--name", "dappmanager-diag-host", "--privileged", "--net=host", "--pid=host", "-v", "/:/host", "busybox", "chroot", "/host", "sh"
     ]);
     expect(args[14]).to.equal(HOST_SCRIPT);
-    for (const s of ["uptime", "tz", "loadavg", "meminfo", "os", "kernel", "df", "links", "addrs", "routes", "netstate", "hwmon", "dmesg", "prevstart", "prevend", "prevkernel", "crashdumps", "crashlast"]) {
+    for (const s of ["uptime", "tz", "loadavg", "meminfo", "os", "kernel", "df", "links", "addrs", "routes", "netstate", "hwmon", "dmesg", "prevstart", "prevend", "prevkernel", "crashdumps", "crashlast", "nvme", "nvmeapst", "smart", "lvm"]) {
       // on its own line even after a file without a final newline
       expect(HOST_SCRIPT).to.include(`echo; echo '### ${s}'`);
     }
