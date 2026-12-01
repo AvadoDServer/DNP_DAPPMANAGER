@@ -69,6 +69,16 @@ const HOST_SCRIPT = [
   "echo; echo '### nvme'; for c in /sys/class/nvme/nvme*; do [ -d \"$c\" ] || continue; printf '%s\\t%s\\t%s\\t%s\\n' \"${c##*/}\" \"$(r $c/model)\" \"$(r $c/firmware_rev)\" \"$(r $c/state)\"; done",
   "echo; echo '### nvmeapst'; r /sys/module/nvme_core/parameters/default_ps_max_latency_us",
   "echo; echo '### smart'; for c in /sys/class/nvme/nvme*; do n=${c##*/}; [ -c \"/dev/$n\" ] || continue; command -v smartctl >/dev/null 2>&1 || { echo \"@@ $n missing\"; continue; }; echo \"@@ $n\"; $T smartctl -j -i -H -A \"/dev/$n\" 2>/dev/null; done",
+  // How far the clock was off when this boot started: every journal entry
+  // has the wall clock and the time since boot, so the first entry of the
+  // boot (before network time set the clock) and the last one differ by the
+  // step. A clock that started fast makes Prometheus drop every sample until
+  // real time catches up. Also the hardware clock's mode (/etc/adjtime: UTC
+  // or LOCAL) and whether network time has synced (systemd-timesyncd).
+  "echo; echo '### clockfirst'; { $T journalctl -b 0 -q -o json --output-fields=_BOOT_ID --no-pager 2>/dev/null; } | head -n 1",
+  "echo; echo '### clocklast'; $T journalctl -b 0 -q -o json --output-fields=_BOOT_ID --no-pager -n 1 2>/dev/null",
+  "echo; echo '### clockrtc'; r /etc/adjtime",
+  "echo; echo '### clocksync'; for f in /run/systemd/timesync/synchronized; do [ -e \"$f\" ] && echo synced; done",
   // The system disk's layout: AVADO OS puts it on LVM, by default one
   // volume across both drives (either failing stops the box).
   // "lv|vg|segtype|devices" per segment
@@ -459,6 +469,39 @@ function parseLvm(ls) {
   return byLv.size ? [...byLv.values()] : null;
 }
 
+// The boot time a journal entry implies (wall clock minus time since boot),
+// in µs, or null
+function bootClockUs(line) {
+  try {
+    const j = JSON.parse(line);
+    const real = Number(j.__REALTIME_TIMESTAMP);
+    const mono = Number(j.__MONOTONIC_TIMESTAMP);
+    return Number.isFinite(real) && Number.isFinite(mono) && real > 0 ? real - mono : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * The box's clock: how far it was off when this boot started (seconds,
+ * positive = fast; 0 when it was never stepped), the hardware clock's mode
+ * and whether network time has synced.
+ * @returns {object|null} { offsetAtBootSeconds, rtcLocal (true|false|null),
+ *   synced (true, or null when unknown) }, null when nothing was read
+ */
+function parseClock(sections) {
+  const first = bootClockUs(lines(sections, "clockfirst")[0]);
+  const last = bootClockUs(lines(sections, "clocklast")[0]);
+  const rtc = lines(sections, "clockrtc")[2];
+  const synced = lines(sections, "clocksync").some(l => l.trim() === "synced");
+  if (first === null && last === null && rtc === undefined && !synced) return null;
+  return {
+    offsetAtBootSeconds: first !== null && last !== null ? Math.round((first - last) / 1e6) : null,
+    rtcLocal: rtc === undefined ? null : /^\s*LOCAL\s*$/.test(rtc),
+    synced: synced || null
+  };
+}
+
 // Private, shared, link-local and loopback ranges; any other IPv4 address on
 // an interface is the box's public address and is not returned
 const PRIVATE_IPV4 = [
@@ -576,6 +619,7 @@ function parseHostOutput(out, now = Date.now()) {
       previousBoot: parsePreviousBoot(sections),
       crashDumps: parseCrashDumps(sections),
       nvme: parseNvme(sections),
+      clock: parseClock(sections),
       lvm: parseLvm(lines(sections, "lvm"))
     }
   );

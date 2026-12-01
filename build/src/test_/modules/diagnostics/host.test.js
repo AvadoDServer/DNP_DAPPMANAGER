@@ -414,6 +414,39 @@ describe("Module: diagnostics/host", () => {
     expect(host.lvm).to.equal(null);
   });
 
+  it("the clock: 52 minutes fast when this boot started (test box 2026-12-01: hardware clock in local time, drifted)", () => {
+    // journalctl -o json: wall clock and time since boot, in µs
+    const entry = (realtime, monotonic) => JSON.stringify({ __CURSOR: "s=1", __REALTIME_TIMESTAMP: String(realtime), __MONOTONIC_TIMESTAMP: String(monotonic), _BOOT_ID: "b" });
+    const BOOT_US = Date.parse("2026-12-01T09:05:52Z") * 1000;
+    const FAST_US = 52 * 60 * 1e6;
+    const out = (first, last, rtc = "LOCAL", synced = true) =>
+      [
+        "### clockfirst",
+        first,
+        "### clocklast",
+        last,
+        "### clockrtc",
+        "0.000000 1606312476 0.000000",
+        "1606312476",
+        rtc,
+        "### clocksync",
+        synced ? "synced" : ""
+      ].join("\n");
+    // the first entry 2 s after boot, read off the fast clock; the last one 6 min in, after network time
+    let c = parseHostOutput(out(entry(BOOT_US + FAST_US + 2e6, 2e6), entry(BOOT_US + 360e6, 360e6)), now).host.clock;
+    expect(c).to.deep.equal({ offsetAtBootSeconds: 3120, rtcLocal: true, synced: true });
+    // a clock that started 90 s slow, hardware clock in UTC, not synced (yet)
+    c = parseHostOutput(out(entry(BOOT_US - 90e6 + 2e6, 2e6), entry(BOOT_US + 360e6, 360e6), "UTC", false), now).host.clock;
+    expect(c).to.deep.equal({ offsetAtBootSeconds: -90, rtcLocal: false, synced: null });
+    // never stepped
+    c = parseHostOutput(out(entry(BOOT_US + 2e6, 2e6), entry(BOOT_US + 360e6, 360e6)), now).host.clock;
+    expect(c.offsetAtBootSeconds).to.equal(0);
+    // no journal: offset unknown
+    c = parseHostOutput(out("", ""), now).host.clock;
+    expect(c).to.deep.equal({ offsetAtBootSeconds: null, rtcLocal: true, synced: true });
+    expect(parseHostOutput(SAMPLE, now).host.clock).to.equal(null);
+  });
+
   it("no NVMe drive (or an older run): null", () => {
     const { host } = parseHostOutput(SAMPLE, now);
     expect(host.nvme).to.equal(null);
@@ -501,7 +534,7 @@ describe("Module: diagnostics/host", () => {
       "run", "--rm", "--name", "dappmanager-diag-host", "--privileged", "--net=host", "--pid=host", "-v", "/:/host", "busybox", "chroot", "/host", "sh"
     ]);
     expect(args[14]).to.equal(HOST_SCRIPT);
-    for (const s of ["uptime", "tz", "loadavg", "meminfo", "os", "kernel", "df", "links", "addrs", "routes", "netstate", "hwmon", "dmesg", "prevstart", "prevend", "prevkernel", "crashdumps", "crashlast", "nvme", "nvmeapst", "smart", "lvm"]) {
+    for (const s of ["uptime", "tz", "loadavg", "meminfo", "os", "kernel", "df", "links", "addrs", "routes", "netstate", "hwmon", "dmesg", "prevstart", "prevend", "prevkernel", "crashdumps", "crashlast", "nvme", "nvmeapst", "smart", "lvm", "clockfirst", "clocklast", "clockrtc", "clocksync"]) {
       // on its own line even after a file without a final newline
       expect(HOST_SCRIPT).to.include(`echo; echo '### ${s}'`);
     }
