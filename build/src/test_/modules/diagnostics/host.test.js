@@ -1,6 +1,6 @@
 const expect = require("chai").expect;
 const proxyquire = require("proxyquire");
-const { parseHostOutput, HOST_SCRIPT, hostCommandArgs } = require("modules/diagnostics/host");
+const { parseHostOutput, HOST_SCRIPT, HOST_TIMEOUT, hostCommandArgs } = require("modules/diagnostics/host");
 
 // HAND-WRITTEN sample of the host script's output, from the formats of
 // /proc/uptime, /proc/loadavg, /proc/meminfo, /etc/os-release, df -kP,
@@ -272,6 +272,35 @@ describe("Module: diagnostics/host", () => {
     expect(host.previousBoot.crash).to.deep.equal([]);
   });
 
+  it("the boot before: no start line (its read timed out), the kernel's first line of that boot instead", () => {
+    // papacoins 2026-12-01: "? to 2026-11-30T20:33:44", and the links coming
+    // up while it booted counted as network trouble
+    const kernelFrom = first => [
+      ...first,
+      "2026-11-30T21:08:49+0100 AVADO kernel: r8169 0000:02:00.0 eno1: Link is Down",
+      "2026-11-30T21:08:52+0100 AVADO kernel: r8169 0000:02:00.0 eno1: Link is Up - 1Gbps/Full - flow control rx/tx",
+      "2026-11-30T21:09:00+0100 AVADO kernel: 8021q: 802.1Q VLAN Support v1.8"
+    ];
+    const out = first =>
+      ["### prevend", "2026-11-30T21:33:44+0100 AVADO dockerd[812]: level=info msg=\"ignoring event\"", "### prevstart", "### prevkernel", ...kernelFrom(first)].join("\n");
+    const p = parseHostOutput(out(["2026-11-30T21:08:47+0100 AVADO kernel: Linux version 5.10.0-18-amd64 (debian-kernel@lists.debian.org)"]), now).host.previousBoot;
+    expect(p.startedAt).to.equal("2026-11-30T20:08:47.000Z");
+    expect(p.endedAt).to.equal("2026-11-30T20:33:44.000Z");
+    expect(p.cleanShutdown).to.equal(false);
+    expect(p.network).to.deep.equal([]);
+    // the 300 lines don't reach back to it: start unknown, nothing guessed
+    const q = parseHostOutput(out([]), now).host.previousBoot;
+    expect(q.startedAt).to.equal(null);
+    expect(q.network).to.have.length(2);
+  });
+
+  it("the first journal read gets 6 s and reads how the boot ended; the whole run 15 s", () => {
+    expect(HOST_SCRIPT).to.include('&& TJ="timeout -k 1 6"');
+    expect(HOST_SCRIPT).to.include("echo; echo '### prevend'; $TJ journalctl -b -1");
+    expect(HOST_SCRIPT.indexOf("journalctl")).to.equal(HOST_SCRIPT.indexOf("$TJ journalctl") + 4);
+    expect(HOST_TIMEOUT).to.equal(15000);
+  });
+
   it("no earlier boot in the journal, no crash dumps: null", () => {
     const { host } = parseHostOutput(SAMPLE, now);
     expect(host.previousBoot).to.equal(null);
@@ -367,7 +396,7 @@ describe("Module: diagnostics/host", () => {
     for (const l of body) {
       const cmd = l.replace(/^echo; echo '### \w+'; /, "");
       // r = $T cat; loops read through r
-      expect(cmd, l).to.match(/^(r |\$T |\{ \$T |for )/);
+      expect(cmd, l).to.match(/^(r |\$T |\$TJ |\{ \$T |for )/);
       if (cmd.startsWith("for ")) expect(cmd).to.not.match(/\$\(cat /);
     }
     expect(body[body.length - 1]).to.include("### hwmon");
@@ -387,10 +416,10 @@ describe("Module: diagnostics/host", () => {
     });
     expect(await host.runHostScript()).to.deep.equal({ output: SAMPLE, error: null });
     expect(calls).to.have.length(1);
-    expect(calls[0].opts).to.deep.equal({ timeout: 10000 });
+    expect(calls[0].opts).to.deep.equal({ timeout: 15000 });
   });
 
-  it("at 10 s: returns the sections printed so far at once, the container is removed in the background", async () => {
+  it("at the time limit: returns the sections printed so far at once, the container is removed in the background", async () => {
     const calls = [];
     // cut while reading the sensors
     const partial = SAMPLE.slice(0, SAMPLE.indexOf("### hwmon") + "### hwmon\nacpitz\t\t27800\n".length);

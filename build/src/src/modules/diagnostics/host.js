@@ -11,13 +11,14 @@ const { scrub } = require("./scrub");
  * Each section starts with a "### <name>" line (after an empty line, as a
  * file such as /etc/os-release may not end with a newline); parseHostOutput
  * splits them. Every read runs under `timeout 3` (coreutils on the host;
- * without it, unguarded), so a hung NVMe sensor or df only empties its own
+ * without it, unguarded; the first journal read gets 6 s, see prevend), so
+ * a hung NVMe sensor or df only empties its own
  * section. The most useful sections come first and sensors last: when the
  * whole run hits HOST_TIMEOUT, the sections printed so far are still parsed
  * and the container (named, so it can be found) is removed.
  */
 
-let HOST_TIMEOUT = 10 * 1000;
+let HOST_TIMEOUT = 15 * 1000;
 const HOST_CONTAINER = "dappmanager-diag-host";
 
 // The lines of a saved crash dump that say what happened (an EFI dump part
@@ -27,7 +28,7 @@ const CRASH_DUMP_LINES =
 
 const HOST_SCRIPT = [
   "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-  'T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 1 3"',
+  'T=""; TJ=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 1 3" && TJ="timeout -k 1 6"',
   'r() { $T cat "$1" 2>/dev/null; }',
   "echo; echo '### uptime'; r /proc/uptime",
   // dmesg -T prints the host's local time: its UTC offset dates the lines
@@ -48,9 +49,12 @@ const HOST_SCRIPT = [
   // The boot before this one, from the persistent journal (AVADO OS keeps
   // it): when it started, its last lines (a proper shutdown ends with
   // "Journal stopped") and its last kernel lines. Empty without a journal
-  // of an earlier boot.
+  // of an earlier boot. The first read finds the boot in a journal of a few
+  // hundred MB that is not in memory yet and can take more than 3 s on a
+  // busy box (seen on a customer box: no start time), so it gets 6 s and
+  // reads what matters most, how the boot ended; the reads after it are fast.
+  "echo; echo '### prevend'; $TJ journalctl -b -1 -q -o short-iso --no-pager -n 3 2>/dev/null",
   "echo; echo '### prevstart'; { $T journalctl -b -1 -q -o short-iso --no-pager 2>/dev/null; } | head -n 1",
-  "echo; echo '### prevend'; $T journalctl -b -1 -q -o short-iso --no-pager -n 3 2>/dev/null",
   "echo; echo '### prevkernel'; $T journalctl -k -b -1 -q -o short-iso --no-pager -n 300 2>/dev/null",
   // Crash dumps the kernel saved (EFI pstore; systemd-pstore moves them to
   // /var/lib/systemd/pstore at boot): "<mtime> <path>", the newest 5, and the
@@ -285,6 +289,9 @@ function journalTime(line) {
   return Number.isFinite(t) ? t : null;
 }
 
+// The kernel's first line of every boot
+const KERNEL_FIRST_LINE = / kernel: Linux version /;
+
 const isoOrNull = t => (t === null ? null : new Date(t).toISOString());
 
 /**
@@ -301,7 +308,11 @@ function parsePreviousBoot(sections) {
   const end = lines(sections, "prevend");
   const kernel = lines(sections, "prevkernel");
   if (!end.length && !kernel.length) return null;
-  const startMs = journalTime(lines(sections, "prevstart")[0]);
+  // Without its first line (the read timed out), the kernel's first line of
+  // that boot, when the last 300 kernel lines reach back that far
+  const startMs =
+    journalTime(lines(sections, "prevstart")[0]) ||
+    (kernel.length && KERNEL_FIRST_LINE.test(kernel[0]) ? journalTime(kernel[0]) : null);
   const endMs = journalTime(end[end.length - 1]) || journalTime(kernel[kernel.length - 1]);
   const cleanShutdown = end.length ? end.some(l => CLEAN_END.test(l)) : null;
   const settled = l => {
