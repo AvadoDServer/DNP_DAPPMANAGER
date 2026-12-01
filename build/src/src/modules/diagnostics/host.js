@@ -26,6 +26,22 @@ const HOST_CONTAINER = "dappmanager-diag-host";
 const CRASH_DUMP_LINES =
   "Panic#|Oops#|Kernel panic|BUG:|Oops:|RIP:|general protection|watchdog|Hardware Error|Machine check|NMI";
 
+// How far the clock was off when this boot started: every journal entry
+// has the wall clock and the time since boot, so the first entry of the
+// boot (before network time set the clock) and the last one differ by the
+// step. A clock that started fast makes Prometheus drop every sample until
+// real time catches up. Also the hardware clock's mode (/etc/adjtime: UTC
+// or LOCAL) and whether network time has synced.
+const CLOCK_LINES = [
+  "echo; echo '### clockfirst'; { $T journalctl -b 0 -q -o json --output-fields=_BOOT_ID --no-pager 2>/dev/null; } | head -n 1",
+  "echo; echo '### clocklast'; $T journalctl -b 0 -q -o json --output-fields=_BOOT_ID --no-pager -n 1 2>/dev/null",
+  "echo; echo '### clockrtc'; r /etc/adjtime",
+  // synced: systemd-timesyncd leaves a file, chrony says "Leap status : Normal"
+  "echo; echo '### clocksync'; for f in /run/systemd/timesync/synchronized; do [ -e \"$f\" ] && echo synced; done; $T chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal' && echo synced",
+  // Which program keeps the time (chronyd, systemd-timesyncd or ntpd)
+  "echo; echo '### clockdaemon'; for d in chronyd systemd-timesyncd ntpd; do pidof $d >/dev/null 2>&1 && echo $d; done"
+];
+
 const HOST_SCRIPT = [
   "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
   'T=""; TJ=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 1 3" && TJ="timeout -k 1 6"',
@@ -69,16 +85,7 @@ const HOST_SCRIPT = [
   "echo; echo '### nvme'; for c in /sys/class/nvme/nvme*; do [ -d \"$c\" ] || continue; printf '%s\\t%s\\t%s\\t%s\\n' \"${c##*/}\" \"$(r $c/model)\" \"$(r $c/firmware_rev)\" \"$(r $c/state)\"; done",
   "echo; echo '### nvmeapst'; r /sys/module/nvme_core/parameters/default_ps_max_latency_us",
   "echo; echo '### smart'; for c in /sys/class/nvme/nvme*; do n=${c##*/}; [ -c \"/dev/$n\" ] || continue; command -v smartctl >/dev/null 2>&1 || { echo \"@@ $n missing\"; continue; }; echo \"@@ $n\"; $T smartctl -j -i -H -A \"/dev/$n\" 2>/dev/null; done",
-  // How far the clock was off when this boot started: every journal entry
-  // has the wall clock and the time since boot, so the first entry of the
-  // boot (before network time set the clock) and the last one differ by the
-  // step. A clock that started fast makes Prometheus drop every sample until
-  // real time catches up. Also the hardware clock's mode (/etc/adjtime: UTC
-  // or LOCAL) and whether network time has synced (systemd-timesyncd).
-  "echo; echo '### clockfirst'; { $T journalctl -b 0 -q -o json --output-fields=_BOOT_ID --no-pager 2>/dev/null; } | head -n 1",
-  "echo; echo '### clocklast'; $T journalctl -b 0 -q -o json --output-fields=_BOOT_ID --no-pager -n 1 2>/dev/null",
-  "echo; echo '### clockrtc'; r /etc/adjtime",
-  "echo; echo '### clocksync'; for f in /run/systemd/timesync/synchronized; do [ -e \"$f\" ] && echo synced; done",
+  ...CLOCK_LINES,
   // The system disk's layout: AVADO OS puts it on LVM, by default one
   // volume across both drives (either failing stops the box).
   // "lv|vg|segtype|devices" per segment
@@ -487,18 +494,21 @@ function bootClockUs(line) {
  * positive = fast; 0 when it was never stepped), the hardware clock's mode
  * and whether network time has synced.
  * @returns {object|null} { offsetAtBootSeconds, rtcLocal (true|false|null),
- *   synced (true, or null when unknown) }, null when nothing was read
+ *   synced (true, or null when unknown), timeDaemon ("chronyd",
+ *   "systemd-timesyncd", "ntpd" or null) }, null when nothing was read
  */
 function parseClock(sections) {
   const first = bootClockUs(lines(sections, "clockfirst")[0]);
   const last = bootClockUs(lines(sections, "clocklast")[0]);
   const rtc = lines(sections, "clockrtc")[2];
   const synced = lines(sections, "clocksync").some(l => l.trim() === "synced");
-  if (first === null && last === null && rtc === undefined && !synced) return null;
+  const daemon = lines(sections, "clockdaemon").length;
+  if (first === null && last === null && rtc === undefined && !synced && !daemon) return null;
   return {
     offsetAtBootSeconds: first !== null && last !== null ? Math.round((first - last) / 1e6) : null,
     rtcLocal: rtc === undefined ? null : /^\s*LOCAL\s*$/.test(rtc),
-    synced: synced || null
+    synced: synced || null,
+    timeDaemon: (lines(sections, "clockdaemon")[0] || "").trim() || null
   };
 }
 
@@ -634,6 +644,8 @@ function parseHostOutput(out, now = Date.now()) {
 
 module.exports = {
   HOST_SCRIPT,
+  CLOCK_LINES,
+  parseClockOutput: out => parseClock(splitSections(out)),
   HOST_TIMEOUT,
   HOST_CONTAINER,
   isPrivateIpv4,

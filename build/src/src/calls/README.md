@@ -405,3 +405,45 @@ thresholds outside 0 to 150 °C (some drives report 65261.8 °C).
   on a hung drive is never joined by a second one, so a drive that stopped
   answering costs one stuck `cat`, not one per poll.
 - Never throws: no sensors is `{ sensors: [], readAt: null }`.
+
+## Clock
+
+### `getClock()`
+
+The box's clock, for the Admin's "The box's clock is off" finding.
+DAPPMANAGER 10.0.65 and newer. Read-only: one short privileged busybox
+container chroots into the host and reads this boot's first and last journal
+entries (wall clock minus time since boot; the difference is how far network
+time moved the clock after the start), `/etc/adjtime` and which time program
+runs. Shared and cached for 5 minutes. The module is `modules/hostClock.js`.
+
+```
+{
+  message,
+  result: {
+    offsetAtBootSeconds: 3120,  // + = the clock was fast when the box started
+    rtcLocal: true,             // the hardware clock is kept in local time (AVADO OS 1)
+    synced: true,               // network time has set the clock (null: not known)
+    timeDaemon: "systemd-timesyncd", // or "chronyd", "ntpd", null
+    readAt: "2026-12-01T10:00:00.000Z"
+  } // or null when it could not be read
+}
+```
+
+### `fixClock()`
+
+The finding's "Fix the clock" button: the hardware clock in UTC, set from the
+system clock, and chrony to keep the time (it corrects the clock within
+seconds after a start and keeps the hardware clock right). Runs in PID 1's
+namespaces (busybox `nsenter`), so apt and systemctl work as on the host.
+Throws, changing nothing, while network time has not set the clock. When apt
+can't install chrony the hardware clock stays fixed and systemd-timesyncd
+keeps the time; `chronyError` says why. One at a time; a running fix is never
+killed.
+
+```
+{
+  message, // "Clock: the built-in clock is set correctly; chrony keeps the time now"
+  result: { rtc: "utc"|"failed", chrony: "already"|"installed"|"failed", chronySynced, chronyError }
+}
+```
