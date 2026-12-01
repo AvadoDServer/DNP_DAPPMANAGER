@@ -8,9 +8,11 @@ const { spawnSync } = require("child_process");
 const hostClock = require("modules/hostClock");
 
 /**
- * FIX_SCRIPT in a real shell, with fake host programs in front of the PATH:
- * `timeout` runs its command, `sleep` returns at once, chronyc/pidof/apt-get
- * and hwclock act as `state` says and note what they were asked.
+ * FIX_SCRIPT in a real shell, with fake host programs in front of the PATH.
+ * `state`: synced, chronyRunning (before), apt ("ok" | "needs-update" |
+ * "lock" | "silent" | "install-fails"), saveFails (the time service in use
+ * can't be downloaded again), chronyStarts ("yes" | "without-filter" |
+ * "never"), hwclockFails. Every fake notes what it was asked in `log`.
  */
 function runFixScript(state) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clockfix-"));
@@ -20,31 +22,48 @@ function runFixScript(state) {
   fs.writeFileSync(log, "");
   const flag = name => path.join(dir, name);
   const tool = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> ${log}\n${body}\n`, { mode: 0o755 });
-  if (state.chronyRunning) fs.writeFileSync(flag("chronyd"), "");
-  if (state.chronyInstalled) fs.writeFileSync(flag("chronyc-installed"), "");
-  tool("timeout", "shift; exec \"$@\"");
+  const starts = state.chronyStarts || "yes";
+  if (state.chronyRunning) fs.writeFileSync(flag("chrony-active"), "");
+  fs.writeFileSync(flag("timesyncd-active"), "");
+  tool("timeout", 'shift; exec "$@"');
   tool("sleep", "exit 0");
   tool("hwclock", state.hwclockFails ? "exit 1" : "exit 0");
-  tool("pidof", `[ "$1" = chronyd ] && [ -e ${flag("chronyd")} ] && exit 0; exit 1`);
-  tool("systemctl", "exit 0");
-  // network time: from chrony (installed) or none on this Mac (no /run/systemd/timesync)
-  tool("chronyc", `[ -e ${flag("chronyc-installed")} ] || exit 127; ${state.synced ? 'echo "Leap status     : Normal"' : 'echo "Leap status     : Not synchronised"'}`);
-  const installOk = `touch ${flag("chronyd")} ${flag("chronyc-installed")}; echo "Setting up chrony"; exit 0`;
+  tool("pidof", "exit 1");
+  tool("sed", `touch ${flag("filter-off")}`);
+  tool("cat", `[ "$1" = "${dir}/back/services" ] && { echo systemd-timesyncd; exit 0; }; exec /bin/cat "$@"`);
+  // network time: chrony says it once it runs (no /run/systemd/timesync here)
+  tool("chronyc", `${state.synced ? 'echo "Leap status     : Normal"' : 'echo "Leap status     : Not synchronised"'}`);
+  tool(
+    "systemctl",
+    `case "$*" in
+  "is-active --quiet chrony") [ -e ${flag("chrony-active")} ];;
+  "is-active --quiet systemd-timesyncd") [ -e ${flag("timesyncd-active")} ];;
+  "restart chrony") [ "${starts}" = without-filter ] && [ -e ${flag("filter-off")} ] && touch ${flag("chrony-active")}; exit 0;;
+  "enable --now systemd-timesyncd") touch ${flag("timesyncd-active")}; exit 0;;
+  *) exit 0;;
+esac`
+  );
+  tool("dpkg-query", `case "$*" in *Status*) printf "install ok installed";; *Version*) printf "247.3-7+deb11u5";; esac`);
+  tool("dpkg", `case "$1" in -r) rm -f ${flag("chrony-active")};; -i) : ;; esac; exit 0`);
+  const installOk = `rm -f ${flag("timesyncd-active")}; [ "${starts}" = yes ] && touch ${flag("chrony-active")}; echo "Setting up chrony"; exit 0`;
   tool(
     "apt-get",
     `case "$*" in
   *update*) touch ${flag("updated")}; exit 0;;
-  *install*)
-    ${state.apt === "ok" ? installOk : ""}
-    ${state.apt === "needs-update" ? `[ -e ${flag("updated")} ] && { ${installOk}; }; echo "E: Unable to locate package chrony"; exit 100` : ""}
+  *download*systemd-timesyncd=*) ${state.saveFails ? 'echo "E: Version 247.3-7+deb11u8 for systemd-timesyncd was not found"; exit 100' : "touch systemd-timesyncd_247.3-7+deb11u5_amd64.deb; exit 0"};;
+  *--download-only*)
+    ${state.apt === "needs-update" ? `[ -e ${flag("updated")} ] && exit 0; echo "E: Unable to locate package chrony"; exit 100` : ""}
     ${state.apt === "lock" ? 'echo "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)"; exit 100' : ""}
     ${state.apt === "silent" ? "exit 1" : ""}
-    ;;
+    exit 0;;
+  *install*)
+    ${state.apt === "install-fails" ? `rm -f ${flag("timesyncd-active")}; echo "E: Sub-process /usr/bin/dpkg returned an error code (1)"; exit 100` : installOk};;
 esac`
   );
-  const script = hostClock.FIX_SCRIPT.replace(/^export PATH=.*$/m, `export PATH=${bin}:/usr/bin:/bin`);
+  const script = hostClock.FIX_SCRIPT.replace(/^export PATH=.*$/m, `export PATH=${bin}:/usr/bin:/bin`).replace("BACK=/var/cache/avado-clockfix", `BACK=${dir}/back`);
   const res = spawnSync("sh", ["-c", script], { encoding: "utf8" });
-  return { out: res.stdout, log: fs.readFileSync(log, "utf8") };
+  const isOn = name => fs.existsSync(flag(name));
+  return { out: res.stdout, log: fs.readFileSync(log, "utf8"), chrony: isOn("chrony-active"), timesyncd: isOn("timesyncd-active") };
 }
 
 describe("Module: hostClock", () => {
@@ -60,46 +79,85 @@ describe("Module: hostClock", () => {
     expect(hostClock.fixArgs().slice(0, 18)).to.deep.equal(["run", "--rm", "--name", "dappmanager-clock-fix", "--privileged", "--net=host", "--pid=host", "busybox", "nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "/bin/sh"]);
   });
 
-  describe("the fix script (a real shell, fake host programs)", () => {
+  describe("the fix script (a real shell, fake host programs)", function () {
+    // Each one runs a real shell and some ten fake programs
+    this.timeout(15000);
+    const lines = out => out.trim().split("\n");
+
     it("changes nothing before network time has set the clock", () => {
-      const { out, log } = runFixScript({ apt: "ok" });
-      expect(out.trim()).to.equal("NOTSYNCED");
-      expect(log).to.not.include("hwclock");
-      expect(log).to.not.include("apt-get");
+      const r = runFixScript({ apt: "ok" });
+      expect(r.out.trim()).to.equal("NOTSYNCED");
+      expect(r.log).to.not.include("hwclock");
+      expect(r.log).to.not.include("apt-get");
     });
 
-    it("hardware clock to UTC, then chrony installed and synced", () => {
-      // A box synced by systemd-timesyncd (/run/systemd/timesync) can't be
-      // faked here, so the fake chronyc reports the sync
-      const { out, log } = runFixScript({ synced: true, chronyInstalled: true, apt: "ok" });
-      expect(out.trim().split("\n")).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
-      expect(log).to.include("hwclock --systohc --utc");
-      expect(log).to.match(/apt-get -q -y -o DPkg::Lock::Timeout=60 .*install chrony/);
-      expect(log).to.not.include("update");
+    it("hardware clock to UTC; chrony downloaded, the way back saved, then installed and synced", () => {
+      const r = runFixScript({ synced: true, apt: "ok" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
+      const order = ["hwclock --systohc --utc", "--download-only install chrony", "download systemd-timesyncd=247.3-7+deb11u5", "-o Dpkg::Options::=--force-confold install chrony"].map(s => r.log.indexOf(s));
+      expect(order.every(i => i >= 0)).to.equal(true);
+      expect([...order].sort((a, b) => a - b)).to.deep.equal(order);
+      expect(r.log).to.include("DPkg::Lock::Timeout=60");
+      expect(r.log).to.not.include("update");
+      expect(r).to.include({ chrony: true, timesyncd: false });
+      expect(r.log).to.include("systemctl stop systemd-timesyncd");
     });
 
-    it("chrony already running: only the hardware clock", () => {
-      const { out, log } = runFixScript({ synced: true, chronyInstalled: true, chronyRunning: true, apt: "ok" });
-      expect(out.trim().split("\n")).to.deep.equal(["RTC UTC", "CHRONY ALREADY"]);
-      expect(log).to.not.include("apt-get");
+    it("chrony already runs: only the hardware clock", () => {
+      const r = runFixScript({ synced: true, chronyRunning: true, apt: "ok" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY ALREADY"]);
+      expect(r.log).to.not.include("apt-get");
     });
 
-    it("old package lists: apt-get update, then the install works", () => {
-      const { out, log } = runFixScript({ synced: true, chronyInstalled: true, apt: "needs-update" });
-      expect(out.trim().split("\n")).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
-      expect(log).to.match(/apt-get .*update/);
+    it("old package lists: apt-get update, then it works", () => {
+      const r = runFixScript({ synced: true, apt: "needs-update" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
+      expect(r.log).to.match(/apt-get .*update/);
     });
 
-    it("apt fails: the hardware clock stays fixed and the reason comes back", () => {
-      let { out } = runFixScript({ synced: true, chronyInstalled: true, apt: "lock" });
-      expect(out.trim().split("\n")).to.deep.equal(["RTC UTC", "CHRONY FAIL E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)"]);
-      ({ out } = runFixScript({ synced: true, chronyInstalled: true, apt: "silent" }));
-      expect(out.trim().split("\n")).to.deep.equal(["RTC UTC", "CHRONY FAIL apt-get exit code 1"]);
+    it("chrony can't be downloaded (apt locked, Debian 11's security archive gone): nothing but the hardware clock changes", () => {
+      let r = runFixScript({ synced: true, apt: "lock" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr), nothing else was changed"]);
+      expect(r.log).to.not.match(/force-confold install chrony/);
+      expect(r).to.include({ chrony: false, timesyncd: true });
+      r = runFixScript({ synced: true, apt: "silent" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL could not download chrony (apt-get exit code 1), nothing else was changed"]);
+    });
+
+    it("the time service in use can't be saved for a way back: chrony is not installed", () => {
+      const r = runFixScript({ synced: true, apt: "ok", saveFails: true });
+      expect(lines(r.out)).to.deep.equal([
+        "RTC UTC",
+        "CHRONY FAIL the time service in use (systemd-timesyncd 247.3-7+deb11u5) could not be saved for a way back, so chrony was not installed",
+      ]);
+      expect(r.log).to.not.match(/force-confold install chrony/);
+      expect(r).to.include({ chrony: false, timesyncd: true });
+    });
+
+    it("chronyd starts only without its syscall filter: tried once with -F 0", () => {
+      const r = runFixScript({ synced: true, apt: "ok", chronyStarts: "without-filter" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
+      expect(r.log).to.include('sed -i s/^DAEMON_OPTS=.*/DAEMON_OPTS="-F 0"/ /etc/default/chrony');
+      expect(r.log).to.include("systemctl restart chrony");
+    });
+
+    it("chronyd never starts: chrony is removed and the time service from before put back", () => {
+      const r = runFixScript({ synced: true, apt: "ok", chronyStarts: "never" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL chrony was installed but did not start; the time service from before was put back"]);
+      expect(r.log).to.include("dpkg -r chrony");
+      expect(r.log).to.match(/dpkg -i .*systemd-timesyncd_247\.3-7\+deb11u5_amd64\.deb/);
+      expect(r).to.include({ chrony: false, timesyncd: true });
+    });
+
+    it("the install itself fails: the time service from before is put back", () => {
+      const r = runFixScript({ synced: true, apt: "install-fails" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL E: Sub-process /usr/bin/dpkg returned an error code (1); the time service from before was put back"]);
+      expect(r.timesyncd).to.equal(true);
     });
 
     it("the hardware clock can't be written: says so and still installs chrony", () => {
-      const { out } = runFixScript({ synced: true, chronyInstalled: true, apt: "ok", hwclockFails: true });
-      expect(out.trim().split("\n")).to.deep.equal(["RTC FAIL", "CHRONY INSTALLED SYNCED"]);
+      const r = runFixScript({ synced: true, apt: "ok", hwclockFails: true });
+      expect(lines(r.out)).to.deep.equal(["RTC FAIL", "CHRONY INSTALLED SYNCED"]);
     });
   });
 

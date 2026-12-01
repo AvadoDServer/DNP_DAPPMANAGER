@@ -39,6 +39,18 @@ const READ_SCRIPT = [
 // host itself, so apt, its maintainer scripts and systemctl work as usual.
 // Prints NOTSYNCED, or "RTC UTC|FAIL" then "CHRONY ALREADY|INSTALLED
 // [SYNCED]|FAIL <why>".
+//
+// Installing chrony removes the time service in use (systemd-timesyncd), so
+// the box must never be left without one:
+// 1. everything is downloaded first: when chrony can't be fetched (Debian
+//    11's security archive answers 404 since its support ended), nothing
+//    but the hardware clock changes;
+// 2. the time service in use is saved (its .deb, in /var/cache/avado-clockfix)
+//    before it is replaced; when it can't be, chrony is not installed;
+// 3. chronyd that does not start is tried once without its syscall filter
+//    (Debian's "-F 1", which some kernels can't load);
+// 4. chronyd that still does not run is removed and the saved time service
+//    put back; once chronyd runs, the service it replaced is stopped.
 const FIX_SCRIPT = `
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
@@ -47,22 +59,51 @@ synced=no
 if command -v chronyc >/dev/null 2>&1 && chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal'; then synced=yes; fi
 if [ "$synced" != yes ]; then echo NOTSYNCED; exit 0; fi
 if timeout 30 hwclock --systohc --utc >/dev/null 2>&1; then echo "RTC UTC"; else echo "RTC FAIL"; fi
-if pidof chronyd >/dev/null 2>&1; then echo "CHRONY ALREADY"; exit 0; fi
+# systemd says which time service runs (pidof can miss a process, e.g. under emulation)
+active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+if active chrony; then echo "CHRONY ALREADY"; exit 0; fi
 APT="timeout 300 apt-get -q -y -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-out=$($APT install chrony 2>&1); rc=$?
+BACK=/var/cache/avado-clockfix
+fail() { echo "CHRONY FAIL $1"; exit 0; }
+why() { w=$(printf '%s\\n' "$1" | grep -E '^(E|Err):' | tail -n 1 | cut -c1-200); [ -n "$w" ] && echo "$w" || echo "$2"; }
+running() { active chrony; }
+waitfor() { i=0; while [ $i -lt "$1" ] && ! running; do sleep 1; i=$((i+1)); done; running; }
+restore() {
+  ls "$BACK"/*.deb >/dev/null 2>&1 || fail "$1; NO TIME SERVICE RUNS: nothing saved to put back"
+  timeout 120 dpkg -r chrony >/dev/null 2>&1
+  timeout 120 dpkg -i "$BACK"/*.deb >/dev/null 2>&1
+  for s in $(cat "$BACK/services" 2>/dev/null); do systemctl enable --now "$s" >/dev/null 2>&1; done
+  sleep 2
+  for s in $(cat "$BACK/services" 2>/dev/null); do active "$s" && fail "$1; the time service from before was put back"; done
+  fail "$1; NO TIME SERVICE RUNS: the one from before could not be started again"
+}
+out=$($APT --download-only install chrony 2>&1); rc=$?
 if [ $rc -ne 0 ]; then
   timeout 300 apt-get -q -o DPkg::Lock::Timeout=60 update >/dev/null 2>&1
-  out=$($APT install chrony 2>&1); rc=$?
+  out=$($APT --download-only install chrony 2>&1); rc=$?
 fi
+[ $rc -eq 0 ] || fail "$(why "$out" "could not download chrony (apt-get exit code $rc)"), nothing else was changed"
+rm -rf "$BACK"; mkdir -p "$BACK"
+for p in systemd-timesyncd:systemd-timesyncd ntp:ntp openntpd:openntpd; do
+  pkg=\${p%%:*}; svc=\${p#*:}
+  dpkg-query -W -f='\${Status}' "$pkg" 2>/dev/null | grep -q "ok installed" || continue
+  v=$(dpkg-query -W -f='\${Version}' "$pkg")
+  (cd "$BACK" && timeout 120 apt-get -q download "$pkg=$v" >/dev/null 2>&1) || fail "the time service in use ($pkg $v) could not be saved for a way back, so chrony was not installed"
+  echo "$svc" >> "$BACK/services"
+done
+out=$($APT install chrony 2>&1); rc=$?
 if [ $rc -ne 0 ]; then
-  why=$(printf '%s\\n' "$out" | grep -E '^(E|Err):' | tail -n 1 | cut -c1-200)
-  [ -n "$why" ] || why="apt-get exit code $rc"
-  echo "CHRONY FAIL $why"
-  exit 0
+  running && fail "$(why "$out" "apt-get exit code $rc"), but chronyd runs"
+  restore "$(why "$out" "apt-get exit code $rc")"
 fi
-i=0; while [ $i -lt 15 ] && ! pidof chronyd >/dev/null 2>&1; do sleep 1; i=$((i+1)); done
-pidof chronyd >/dev/null 2>&1 || { systemctl restart chrony >/dev/null 2>&1; sleep 3; }
-pidof chronyd >/dev/null 2>&1 || { echo "CHRONY FAIL installed but not running"; exit 0; }
+if ! waitfor 15; then
+  sed -i 's/^DAEMON_OPTS=.*/DAEMON_OPTS="-F 0"/' /etc/default/chrony 2>/dev/null
+  systemctl restart chrony >/dev/null 2>&1
+  waitfor 10 || restore "chrony was installed but did not start"
+fi
+# The service chrony replaced must not keep running next to it (removing
+# its package normally stops it)
+for s in $(cat "$BACK/services" 2>/dev/null); do systemctl stop "$s" >/dev/null 2>&1; done
 i=0; while [ $i -lt 30 ]; do
   chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal' && { echo "CHRONY INSTALLED SYNCED"; exit 0; }
   sleep 1; i=$((i+1))
