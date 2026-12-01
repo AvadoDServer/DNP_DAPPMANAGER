@@ -29,6 +29,8 @@ function runFixScript(state) {
   tool("sleep", "exit 0");
   tool("hwclock", state.hwclockFails ? "exit 1" : "exit 0");
   tool("pidof", "exit 1");
+  tool("uname", "echo x86_64");
+  tool("perl", state.kernelTzFails ? "exit 1" : "exit 0");
   tool("sed", `touch ${flag("filter-off")}`);
   tool("cat", `[ "$1" = "${dir}/back/services" ] && { echo systemd-timesyncd; exit 0; }; exec /bin/cat "$@"`);
   // network time: chrony says it once it runs (no /run/systemd/timesync here)
@@ -82,7 +84,8 @@ describe("Module: hostClock", () => {
   describe("the fix script (a real shell, fake host programs)", function () {
     // Each one runs a real shell and some ten fake programs
     this.timeout(15000);
-    const lines = out => out.trim().split("\n");
+    // The kernel timezone line is checked on its own (first test)
+    const lines = out => out.trim().split("\n").filter(l => !l.startsWith("KERNELTZ "));
 
     it("changes nothing before network time has set the clock", () => {
       const r = runFixScript({ apt: "ok" });
@@ -94,7 +97,9 @@ describe("Module: hostClock", () => {
     it("hardware clock to UTC; chrony downloaded, the way back saved, then installed and synced", () => {
       const r = runFixScript({ synced: true, apt: "ok" });
       expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
-      const order = ["hwclock --systohc --utc", "--download-only install chrony", "download systemd-timesyncd=247.3-7+deb11u5", "-o Dpkg::Options::=--force-confold install chrony"].map(s => r.log.indexOf(s));
+      expect(r.out.trim().split("\n")[0]).to.equal("KERNELTZ UTC");
+      expect(r.log).to.match(/perl -e my \$tz = pack\(q\(ii\), 0, 0\); exit\(syscall\(164, 0, \$tz\)/);
+      const order = ["perl -e", "hwclock --systohc --utc", "--download-only install chrony", "download systemd-timesyncd=247.3-7+deb11u5", "-o Dpkg::Options::=--force-confold install chrony"].map(s => r.log.indexOf(s));
       expect(order.every(i => i >= 0)).to.equal(true);
       expect([...order].sort((a, b) => a - b)).to.deep.equal(order);
       expect(r.log).to.include("DPkg::Lock::Timeout=60");
@@ -155,6 +160,11 @@ describe("Module: hostClock", () => {
       expect(r.timesyncd).to.equal(true);
     });
 
+    it("the kernel timezone can't be set: says so, the rest goes on", () => {
+      const r = runFixScript({ synced: true, apt: "ok", kernelTzFails: true });
+      expect(r.out.trim().split("\n")).to.deep.equal(["KERNELTZ FAIL", "RTC UTC", "CHRONY INSTALLED SYNCED"]);
+    });
+
     it("the hardware clock can't be written: says so and still installs chrony", () => {
       const r = runFixScript({ synced: true, apt: "ok", hwclockFails: true });
       expect(lines(r.out)).to.deep.equal(["RTC FAIL", "CHRONY INSTALLED SYNCED"]);
@@ -162,12 +172,13 @@ describe("Module: hostClock", () => {
   });
 
   it("parseFixOutput", () => {
-    expect(hostClock.parseFixOutput("NOTSYNCED\n")).to.deep.equal({ notSynced: true, rtc: null, chrony: null, chronySynced: false, chronyError: null });
-    expect(hostClock.parseFixOutput("RTC UTC\nCHRONY INSTALLED\n")).to.deep.equal({ notSynced: false, rtc: "utc", chrony: "installed", chronySynced: false, chronyError: null });
+    expect(hostClock.parseFixOutput("NOTSYNCED\n")).to.deep.equal({ notSynced: true, kernelTz: null, rtc: null, chrony: null, chronySynced: false, chronyError: null });
+    expect(hostClock.parseFixOutput("KERNELTZ UTC\nRTC UTC\nCHRONY INSTALLED\n")).to.deep.equal({ notSynced: false, kernelTz: "utc", rtc: "utc", chrony: "installed", chronySynced: false, chronyError: null });
     expect(hostClock.parseFixOutput("RTC UTC\nCHRONY INSTALLED SYNCED\n")).to.include({ chrony: "installed", chronySynced: true });
     expect(hostClock.parseFixOutput("RTC UTC\nCHRONY ALREADY\n")).to.include({ chrony: "already" });
-    expect(hostClock.parseFixOutput("RTC FAIL\nCHRONY FAIL E: Unable to locate package chrony\n")).to.deep.equal({
+    expect(hostClock.parseFixOutput("KERNELTZ FAIL\nRTC FAIL\nCHRONY FAIL E: Unable to locate package chrony\n")).to.deep.equal({
       notSynced: false,
+      kernelTz: "failed",
       rtc: "failed",
       chrony: "failed",
       chronySynced: false,

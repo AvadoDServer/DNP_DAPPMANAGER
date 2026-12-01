@@ -49,6 +49,8 @@ const READ_SCRIPT = [
 //    before it is replaced; when it can't be, chrony is not installed;
 // 3. chronyd that does not start is tried once without its syscall filter
 //    (Debian's "-F 1", which some kernels can't load);
+// The hardware clock goes to UTC first, and the kernel's timezone offset to 0
+// so its 11-minute sync does not write local time back (seen on the test box).
 // 4. chronyd that still does not run is removed and the saved time service
 //    put back; once chronyd runs, the service it replaced is stopped.
 const FIX_SCRIPT = `
@@ -58,6 +60,12 @@ synced=no
 [ -e /run/systemd/timesync/synchronized ] && synced=yes
 if command -v chronyc >/dev/null 2>&1 && chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal'; then synced=yes; fi
 if [ "$synced" != yes ]; then echo NOTSYNCED; exit 0; fi
+# A box that started with its hardware clock in local time has the kernel
+# writing local time back to it every 11 minutes while the time is synced
+# (its timezone offset, set at boot). With the offset at 0 it writes UTC, as
+# on a box that started in UTC. settimeofday(NULL, {0, 0}): syscall 164 on
+# x86_64, through perl (perl-base is on every Debian).
+if [ "$(uname -m)" = x86_64 ] && perl -e 'my $tz = pack(q(ii), 0, 0); exit(syscall(164, 0, $tz) == 0 ? 0 : 1)' >/dev/null 2>&1; then echo "KERNELTZ UTC"; else echo "KERNELTZ FAIL"; fi
 if timeout 30 hwclock --systohc --utc >/dev/null 2>&1; then echo "RTC UTC"; else echo "RTC FAIL"; fi
 # systemd says which time service runs (pidof can miss a process, e.g. under emulation)
 active() { systemctl is-active --quiet "$1" 2>/dev/null; }
@@ -187,12 +195,13 @@ function parseFixOutput(out) {
   const lines = String(out || "")
     .split("\n")
     .map(l => l.trim());
-  if (lines.includes("NOTSYNCED")) return { notSynced: true, rtc: null, chrony: null, chronySynced: false, chronyError: null };
+  if (lines.includes("NOTSYNCED")) return { notSynced: true, kernelTz: null, rtc: null, chrony: null, chronySynced: false, chronyError: null };
   const rtc = lines.includes("RTC UTC") ? "utc" : lines.includes("RTC FAIL") ? "failed" : null;
   const c = lines.find(l => l.startsWith("CHRONY ")) || "";
   const chrony = /^CHRONY ALREADY/.test(c) ? "already" : /^CHRONY INSTALLED/.test(c) ? "installed" : /^CHRONY FAIL/.test(c) ? "failed" : null;
   return {
     notSynced: false,
+    kernelTz: lines.includes("KERNELTZ UTC") ? "utc" : lines.includes("KERNELTZ FAIL") ? "failed" : null,
     rtc,
     chrony,
     chronySynced: /^CHRONY INSTALLED SYNCED/.test(c),
@@ -203,7 +212,7 @@ function parseFixOutput(out) {
 /**
  * The hardware clock in UTC, set from the system clock, and chrony. Changes
  * nothing unless network time has set the clock.
- * @returns {Promise<{ notSynced, rtc: "utc"|"failed"|null,
+ * @returns {Promise<{ notSynced, kernelTz: "utc"|"failed"|null, rtc: "utc"|"failed"|null,
  *   chrony: "already"|"installed"|"failed"|null, chronySynced, chronyError }>}
  */
 async function fixClock() {
