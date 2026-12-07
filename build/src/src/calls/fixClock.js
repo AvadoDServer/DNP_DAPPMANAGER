@@ -10,9 +10,11 @@ const getClock = require("./getClock");
  *
  * Throws when network time has not set the clock yet (writing the hardware
  * clock then would keep a wrong time). When chrony can't be installed the
- * hardware clock is still fixed: the result says why (chronyError).
+ * hardware clock is still fixed: the result says why (chronyError). An
+ * install that was cut off earlier on the box (apt then refuses everything)
+ * is finished first (dpkgFinished).
  *
- * @returns {object} result: { rtc: "utc"|"failed", chrony:
+ * @returns {object} result: { rtc: "utc"|"failed", dpkgFinished, chrony:
  *   "already"|"installed"|"failed", chronySynced, chronyError }
  */
 
@@ -26,6 +28,7 @@ const MESSAGES = {
 
 function messageOf(r) {
   const parts = [r.rtc === "utc" ? "the built-in clock is set correctly" : "the built-in clock could not be set"];
+  if (r.dpkgFinished) parts.push("a software install that was cut off earlier was finished");
   if (r.chrony === "installed") parts.push(`chrony keeps the time now${r.chronySynced ? "" : " (it is still getting the time)"}`);
   if (r.chrony === "already") parts.push("chrony already keeps the time");
   if (r.chrony === "failed") parts.push(`chrony could not be installed (${r.chronyError}), so the standard time service keeps the time as before`);
@@ -43,7 +46,7 @@ const fixClock = async () => {
       message: messageOf(r),
       logMessage: true,
       userAction: true,
-      result: { rtc: r.rtc, chrony: r.chrony, chronySynced: r.chronySynced, chronyError: r.chronyError }
+      result: { rtc: r.rtc, dpkgFinished: Boolean(r.dpkgFinished), chrony: r.chrony, chronySynced: r.chronySynced, chronyError: r.chronyError }
     };
   } finally {
     running = null;

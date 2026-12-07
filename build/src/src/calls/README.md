@@ -441,9 +441,17 @@ can't install chrony the hardware clock stays fixed and systemd-timesyncd
 keeps the time; `chronyError` says why. One at a time; a running fix is never
 killed.
 
+A box where an install was cut off earlier (a power cut, a forced restart)
+has dpkg unfinished, and apt refuses everything until it is done ("E: dpkg
+was interrupted, you must manually run 'dpkg --configure -a'"). The fix
+finishes it first (`dpkgFinished`), as a unit of the host's systemd
+(`avado-dpkg-configure`, its output is in the host's journal), so it is not
+cut off again when it restarts Docker. When that takes longer than 5 minutes
+it keeps running and the fix says to try again.
+
 ```
 {
   message, // "Clock: the built-in clock is set correctly; chrony keeps the time now"
-  result: { rtc: "utc"|"failed", chrony: "already"|"installed"|"failed", chronySynced, chronyError }
+  result: { rtc: "utc"|"failed", dpkgFinished, chrony: "already"|"installed"|"failed", chronySynced, chronyError }
 }
 ```

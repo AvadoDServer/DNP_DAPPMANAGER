@@ -10,9 +10,12 @@ const hostClock = require("modules/hostClock");
 /**
  * FIX_SCRIPT in a real shell, with fake host programs in front of the PATH.
  * `state`: synced, chronyRunning (before), apt ("ok" | "needs-update" |
- * "lock" | "silent" | "install-fails"), saveFails (the time service in use
- * can't be downloaded again), chronyStarts ("yes" | "without-filter" |
- * "never"), hwclockFails. Every fake notes what it was asked in `log`.
+ * "lock" | "silent" | "install-fails" | "unfinished": dpkg was cut off
+ * earlier, apt refuses everything until it has finished), finish (what
+ * finishing it does: "ok" | "fails" | "timeout"), finishRunning (an earlier
+ * try is still at it), saveFails (the time service in use can't be
+ * downloaded again), chronyStarts ("yes" | "without-filter" | "never"),
+ * hwclockFails. Every fake notes what it was asked in `log`.
  */
 function runFixScript(state) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "clockfix-"));
@@ -40,6 +43,7 @@ function runFixScript(state) {
     `case "$*" in
   "is-active --quiet chrony") [ -e ${flag("chrony-active")} ];;
   "is-active --quiet systemd-timesyncd") [ -e ${flag("timesyncd-active")} ];;
+  "is-active --quiet avado-dpkg-configure") [ -e ${flag("unit-active")} ];;
   "restart chrony") [ "${starts}" = without-filter ] && [ -e ${flag("filter-off")} ] && touch ${flag("chrony-active")}; exit 0;;
   "enable --now systemd-timesyncd") touch ${flag("timesyncd-active")}; exit 0;;
   *) exit 0;;
@@ -47,11 +51,22 @@ esac`
   );
   tool("dpkg-query", `case "$*" in *Status*) printf "install ok installed";; *Version*) printf "247.3-7+deb11u5";; esac`);
   tool("dpkg", `case "$1" in -r) rm -f ${flag("chrony-active")};; -i) : ;; esac; exit 0`);
+  // The host's systemd runs "dpkg --configure -a" as a unit. After 5 minutes
+  // timeout ends the wait (124) and the unit goes on. While dpkg runs apt
+  // can't get its lock; it only says "interrupted" when no dpkg runs.
+  const finish = state.finish || "ok";
+  if (state.finishRunning) fs.writeFileSync(flag("unit-active"), "");
+  tool("systemd-run", finish === "ok" ? `touch ${flag("dpkg-finished")}; exit 0` : finish === "timeout" ? `touch ${flag("unit-active")}; exit 124` : "exit 1");
+  const unfinished = `[ -e ${flag("unit-active")} ] && { echo "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 900 (dpkg)"; exit 100; }
+[ -e ${flag("dpkg-finished")} ] || { echo "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem. "; exit 100; }`;
   const installOk = `rm -f ${flag("timesyncd-active")}; [ "${starts}" = yes ] && touch ${flag("chrony-active")}; echo "Setting up chrony"; exit 0`;
   tool(
     "apt-get",
     `case "$*" in
   *update*) touch ${flag("updated")}; exit 0;;
+esac
+${state.apt === "unfinished" ? unfinished : ""}
+case "$*" in
   *download*systemd-timesyncd=*) ${state.saveFails ? 'echo "E: Version 247.3-7+deb11u8 for systemd-timesyncd was not found"; exit 100' : "touch systemd-timesyncd_247.3-7+deb11u5_amd64.deb; exit 0"};;
   *--download-only*)
     ${state.apt === "needs-update" ? `[ -e ${flag("updated")} ] && exit 0; echo "E: Unable to locate package chrony"; exit 100` : ""}
@@ -160,6 +175,38 @@ describe("Module: hostClock", () => {
       expect(r.timesyncd).to.equal(true);
     });
 
+    it("an install that was cut off earlier (dpkg unfinished): the host's systemd finishes it, then chrony is installed", () => {
+      const r = runFixScript({ synced: true, apt: "unfinished" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "DPKG FINISHED", "CHRONY INSTALLED SYNCED"]);
+      // A unit of the host and no pipe to this script: finishing a Docker package restarts Docker, which ends this script
+      expect(r.log).to.include("systemd-run --quiet --wait --collect --unit=avado-dpkg-configure -E DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a\n");
+      expect(r.log.indexOf("systemd-run")).to.be.below(r.log.indexOf("force-confold install chrony"));
+      expect(r).to.include({ chrony: true, timesyncd: false });
+    });
+
+    it("dpkg is left alone when apt works", () => {
+      for (const apt of ["ok", "needs-update", "lock", "silent"]) expect(runFixScript({ synced: true, apt }).log).to.not.include("systemd-run");
+    });
+
+    it("the cut-off install can't be finished: chrony is not installed and the time service stays", () => {
+      const r = runFixScript({ synced: true, apt: "unfinished", finish: "fails" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL an earlier software install on the box was cut off and could not be finished (dpkg exit code 1), so chrony was not installed"]);
+      expect(r.log).to.not.match(/force-confold install chrony/);
+      expect(r).to.include({ chrony: false, timesyncd: true });
+    });
+
+    it("finishing it takes longer than this fix waits, or an earlier try is still at it: try again later", () => {
+      const later = ["RTC UTC", "CHRONY FAIL an earlier software install on the box is still being finished, try again in a few minutes"];
+      let r = runFixScript({ synced: true, apt: "unfinished", finish: "timeout" });
+      expect(lines(r.out)).to.deep.equal(later);
+      expect(r.log).to.include("systemd-run");
+      expect(r.log).to.not.match(/force-confold install chrony/);
+      expect(r).to.include({ chrony: false, timesyncd: true });
+      r = runFixScript({ synced: true, apt: "unfinished", finishRunning: true });
+      expect(lines(r.out)).to.deep.equal(later);
+      expect(r.log).to.not.include("systemd-run");
+    });
+
     it("the kernel timezone can't be set: says so, the rest goes on", () => {
       const r = runFixScript({ synced: true, apt: "ok", kernelTzFails: true });
       expect(r.out.trim().split("\n")).to.deep.equal(["KERNELTZ FAIL", "RTC UTC", "CHRONY INSTALLED SYNCED"]);
@@ -172,14 +219,16 @@ describe("Module: hostClock", () => {
   });
 
   it("parseFixOutput", () => {
-    expect(hostClock.parseFixOutput("NOTSYNCED\n")).to.deep.equal({ notSynced: true, kernelTz: null, rtc: null, chrony: null, chronySynced: false, chronyError: null });
-    expect(hostClock.parseFixOutput("KERNELTZ UTC\nRTC UTC\nCHRONY INSTALLED\n")).to.deep.equal({ notSynced: false, kernelTz: "utc", rtc: "utc", chrony: "installed", chronySynced: false, chronyError: null });
+    expect(hostClock.parseFixOutput("NOTSYNCED\n")).to.deep.equal({ notSynced: true, kernelTz: null, rtc: null, dpkgFinished: false, chrony: null, chronySynced: false, chronyError: null });
+    expect(hostClock.parseFixOutput("KERNELTZ UTC\nRTC UTC\nCHRONY INSTALLED\n")).to.deep.equal({ notSynced: false, kernelTz: "utc", rtc: "utc", dpkgFinished: false, chrony: "installed", chronySynced: false, chronyError: null });
+    expect(hostClock.parseFixOutput("RTC UTC\nDPKG FINISHED\nCHRONY INSTALLED SYNCED\n")).to.include({ dpkgFinished: true, chrony: "installed", chronySynced: true });
     expect(hostClock.parseFixOutput("RTC UTC\nCHRONY INSTALLED SYNCED\n")).to.include({ chrony: "installed", chronySynced: true });
     expect(hostClock.parseFixOutput("RTC UTC\nCHRONY ALREADY\n")).to.include({ chrony: "already" });
     expect(hostClock.parseFixOutput("KERNELTZ FAIL\nRTC FAIL\nCHRONY FAIL E: Unable to locate package chrony\n")).to.deep.equal({
       notSynced: false,
       kernelTz: "failed",
       rtc: "failed",
+      dpkgFinished: false,
       chrony: "failed",
       chronySynced: false,
       chronyError: "E: Unable to locate package chrony"
@@ -245,7 +294,7 @@ describe("Calls > getClock and fixClock", () => {
     expect(reads).to.equal(1);
     const r = await fixClock();
     expect(r.message).to.equal("Clock: the built-in clock is set correctly; chrony keeps the time now");
-    expect(r.result).to.deep.equal({ rtc: "utc", chrony: "installed", chronySynced: true, chronyError: null });
+    expect(r.result).to.deep.equal({ rtc: "utc", dpkgFinished: false, chrony: "installed", chronySynced: true, chronyError: null });
     await getClock();
     expect(reads).to.equal(2);
   });
@@ -273,6 +322,10 @@ describe("Calls > getClock and fixClock", () => {
     expect((await fixClock()).message).to.equal(
       "Clock: the built-in clock is set correctly; chrony could not be installed (E: Unable to locate package chrony), so the standard time service keeps the time as before"
     );
+    answer = { notSynced: false, rtc: "utc", dpkgFinished: true, chrony: "installed", chronySynced: true, chronyError: null };
+    const finished = await fixClock();
+    expect(finished.message).to.equal("Clock: the built-in clock is set correctly; a software install that was cut off earlier was finished; chrony keeps the time now");
+    expect(finished.result).to.deep.equal({ rtc: "utc", dpkgFinished: true, chrony: "installed", chronySynced: true, chronyError: null });
     answer = () => new Promise(resolve => (release = resolve));
     const first = fixClock();
     err = await fixClock().catch(e => e);
