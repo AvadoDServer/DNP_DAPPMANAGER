@@ -24,8 +24,9 @@ const logs = require("logs.js")(module);
 const READ_CONTAINER = "dappmanager-clock-host";
 const FIX_CONTAINER = "dappmanager-clock-fix";
 let READ_TIMEOUT = 15 * 1000;
-// apt-get update and install each get 5 minutes (a slow line)
-let FIX_TIMEOUT = 12 * 60 * 1000;
+// apt-get update and install each get 5 minutes (a slow line), and so does
+// finishing an install that was cut off earlier
+let FIX_TIMEOUT = 18 * 60 * 1000;
 
 const READ_SCRIPT = [
   "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -37,8 +38,8 @@ const READ_SCRIPT = [
 
 // Runs in all of PID 1's namespaces (nsenter), i.e. as a program on the
 // host itself, so apt, its maintainer scripts and systemctl work as usual.
-// Prints NOTSYNCED, or "RTC UTC|FAIL" then "CHRONY ALREADY|INSTALLED
-// [SYNCED]|FAIL <why>".
+// Prints NOTSYNCED, or "RTC UTC|FAIL", "DPKG FINISHED" when it had to finish
+// an earlier install, then "CHRONY ALREADY|INSTALLED [SYNCED]|FAIL <why>".
 //
 // Installing chrony removes the time service in use (systemd-timesyncd), so
 // the box must never be left without one:
@@ -53,6 +54,15 @@ const READ_SCRIPT = [
 // so its 11-minute sync does not write local time back (seen on the test box).
 // 4. chronyd that still does not run is removed and the saved time service
 //    put back; once chronyd runs, the service it replaced is stopped.
+//
+// An install that was cut off earlier (a power cut, a forced restart) leaves
+// dpkg unfinished, and apt then refuses everything, a download too ("E: dpkg
+// was interrupted, you must manually run 'dpkg --configure -a'": seen on a
+// customer's box). dpkg finishes it first, as a unit of the host's systemd
+// and without a pipe back to this script: the script runs in a container,
+// and finishing a Docker package restarts Docker, which would cut dpkg off
+// again. A unit that takes longer than 5 minutes keeps running (only the
+// wait for it ends); the next click finds it done, or still at it.
 const FIX_SCRIPT = `
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
@@ -85,7 +95,21 @@ restore() {
   for s in $(cat "$BACK/services" 2>/dev/null); do active "$s" && fail "$1; the time service from before was put back"; done
   fail "$1; NO TIME SERVICE RUNS: the one from before could not be started again"
 }
+unfinished() { printf '%s\\n' "$1" | grep -q "dpkg was interrupted"; }
 out=$($APT --download-only install chrony 2>&1); rc=$?
+finished=no
+if [ $rc -ne 0 ] && unfinished "$out"; then
+  timeout 300 systemd-run --quiet --wait --collect --unit=avado-dpkg-configure -E DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a >/dev/null 2>&1; frc=$?
+  out=$($APT --download-only install chrony 2>&1); rc=$?
+  if [ $rc -ne 0 ] && unfinished "$out" && ! active avado-dpkg-configure; then
+    fail "an earlier software install on the box was cut off and could not be finished (dpkg exit code $frc), so chrony was not installed"
+  fi
+  finished=yes
+fi
+# dpkg still at it (this click's unit after its 5 minutes, or an earlier
+# click's): apt can't get dpkg's lock meanwhile
+if [ $rc -ne 0 ] && active avado-dpkg-configure; then fail "an earlier software install on the box is still being finished, try again in a few minutes"; fi
+[ "$finished" = yes ] && echo "DPKG FINISHED"
 if [ $rc -ne 0 ]; then
   timeout 300 apt-get -q -o DPkg::Lock::Timeout=60 update >/dev/null 2>&1
   out=$($APT --download-only install chrony 2>&1); rc=$?
@@ -195,7 +219,7 @@ function parseFixOutput(out) {
   const lines = String(out || "")
     .split("\n")
     .map(l => l.trim());
-  if (lines.includes("NOTSYNCED")) return { notSynced: true, kernelTz: null, rtc: null, chrony: null, chronySynced: false, chronyError: null };
+  if (lines.includes("NOTSYNCED")) return { notSynced: true, kernelTz: null, rtc: null, dpkgFinished: false, chrony: null, chronySynced: false, chronyError: null };
   const rtc = lines.includes("RTC UTC") ? "utc" : lines.includes("RTC FAIL") ? "failed" : null;
   const c = lines.find(l => l.startsWith("CHRONY ")) || "";
   const chrony = /^CHRONY ALREADY/.test(c) ? "already" : /^CHRONY INSTALLED/.test(c) ? "installed" : /^CHRONY FAIL/.test(c) ? "failed" : null;
@@ -203,6 +227,7 @@ function parseFixOutput(out) {
     notSynced: false,
     kernelTz: lines.includes("KERNELTZ UTC") ? "utc" : lines.includes("KERNELTZ FAIL") ? "failed" : null,
     rtc,
+    dpkgFinished: lines.includes("DPKG FINISHED"),
     chrony,
     chronySynced: /^CHRONY INSTALLED SYNCED/.test(c),
     chronyError: chrony === "failed" ? c.replace(/^CHRONY FAIL\s*/, "") || "unknown error" : null
@@ -213,7 +238,7 @@ function parseFixOutput(out) {
  * The hardware clock in UTC, set from the system clock, and chrony. Changes
  * nothing unless network time has set the clock.
  * @returns {Promise<{ notSynced, kernelTz: "utc"|"failed"|null, rtc: "utc"|"failed"|null,
- *   chrony: "already"|"installed"|"failed"|null, chronySynced, chronyError }>}
+ *   dpkgFinished (an install that was cut off earlier had to be finished first), chrony: "already"|"installed"|"failed"|null, chronySynced, chronyError }>}
  */
 async function fixClock() {
   const result = parseFixOutput(await runContainer(FIX_CONTAINER, fixArgs(), FIX_TIMEOUT, { removeLeftover: false }));
