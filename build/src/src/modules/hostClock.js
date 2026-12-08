@@ -102,12 +102,25 @@ restore() {
 unfinished() { printf '%s\\n' "$1" | grep -q "dpkg was interrupted"; }
 # PKG VERSION: the way back built from what dpkg installed, as dpkg-repack
 # does (the package's files as they are now, its control data and maintainer
-# scripts), for a version no longer on the Debian mirror
+# scripts), for a version no longer on the Debian mirror. A folder with files
+# under it is made as a folder with the owner and mode of what it is on the
+# host, never copied: on a merged-/usr box (the Debian 11 installer's
+# default) /lib is a link to /usr/lib, and a copied link breaks the files
+# under it. The rest (files, links, empty folders) is copied as it is.
 repack() {
   W="$BACK/work"; R="$W/root"; deb="$BACK/\${1}_\${2}_rebuilt.deb"
   rm -rf "$W"; mkdir -p "$R/DEBIAN" || return 1
-  dpkg-query -L "$1" 2>/dev/null | awk '/^\\// && $0 != "/." { print substr($0, 2) }' > "$W/files"
-  if [ -s "$W/files" ] \\
+  dpkg-query -L "$1" 2>/dev/null | awk '/^\\// && $0 != "/." { f = substr($0, 2); all[++n] = f; k = split(f, a, "/"); p = a[1]; for (i = 1; i < k; i++) { parent[p] = 1; p = p "/" a[i + 1] } }
+    END { for (i = 1; i <= n; i++) print ((all[i] in parent) ? "d " : "f ") all[i] }' > "$W/list"
+  ok=yes
+  while IFS= read -r e; do
+    f=\${e#? }
+    case "$e" in
+      d*) m=$(stat -L -c '%u:%g %a' "/$f" 2>/dev/null) && mkdir -p "$R/$f" && chown "\${m% *}" "$R/$f" && chmod "\${m#* }" "$R/$f" || ok=no;;
+      *) printf '%s\\n' "$f";;
+    esac
+  done < "$W/list" > "$W/files"
+  if [ "$ok" = yes ] && [ -s "$W/list" ] \\
     && tar -C / --no-recursion -cf "$W/data.tar" -T "$W/files" 2>/dev/null \\
     && tar -C "$R" -xpf "$W/data.tar" 2>/dev/null \\
     && dpkg-query -s "$1" 2>/dev/null | awk '/^[^ ]/ { skip = ($0 ~ /^(Status|Conffiles|Config-Version):/) } !skip' > "$R/DEBIAN/control" \\

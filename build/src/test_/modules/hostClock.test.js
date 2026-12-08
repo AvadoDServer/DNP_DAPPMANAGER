@@ -52,7 +52,7 @@ esac`
   tool(
     "dpkg-query",
     `case "$*" in
-  "-L "*) printf '/.\\n/etc\\n/etc/systemd\\n/etc/systemd/timesyncd.conf\\n/lib/systemd/systemd-timesyncd\\ndiverted by other to: /usr/x\\n';;
+  "-L "*) printf '/.\\n/etc\\n/etc/systemd\\n/etc/systemd/timesyncd.conf\\n/lib\\n/lib/systemd\\n/lib/systemd/systemd-timesyncd\\ndiverted by other to: /usr/x\\n';;
   "-s "*) printf 'Package: systemd-timesyncd\\nStatus: install ok installed\\nPriority: optional\\nVersion: 247.3-7+deb11u5\\nConffiles:\\n /etc/systemd/timesyncd.conf 0123\\n /etc/old.conf 4567 obsolete\\nDescription: minimal NTP client\\n a longer description\\n';;
   *Conffiles*) printf ' /etc/systemd/timesyncd.conf 0123\\n /etc/old.conf 4567 obsolete\\n';;
   *Status*) printf "install ok installed";;
@@ -62,10 +62,14 @@ esac`
   // The way back built from the installed files (when its version is no
   // longer on the mirror): what went into it is kept for the test to read
   tool("tar", `case "$4" in -cf) cp "$7" ${flag("tar-files")}; : > "$5";; esac; exit 0`);
+  // The host's folders: /lib is a link to /usr/lib on a merged-/usr system
+  tool("stat", 'echo "0:0 755"');
+  tool("chown", "exit 0");
+  tool("chmod", "exit 0");
   tool(
     "dpkg-deb",
     `case "$1" in
-  --build) ${state.repackFails ? "exit 2" : `cp "$2/DEBIAN/control" ${flag("built-control")}; cp "$2/DEBIAN/conffiles" ${flag("built-conffiles")} 2>/dev/null; : > "$3"; exit 0`};;
+  --build) ${state.repackFails ? "exit 2" : `cp "$2/DEBIAN/control" ${flag("built-control")}; cp "$2/DEBIAN/conffiles" ${flag("built-conffiles")} 2>/dev/null; (cd "$2" && find . -type d ! -path ./DEBIAN | sort) > ${flag("built-dirs")}; : > "$3"; exit 0`};;
   -f) case "$3" in Package) echo systemd-timesyncd;; Version) echo 247.3-7+deb11u5;; esac;;
 esac`
   );
@@ -106,7 +110,7 @@ esac`
     chrony: isOn("chrony-active"),
     timesyncd: isOn("timesyncd-active"),
     back: isOn("back") ? fs.readdirSync(flag("back")).sort() : [],
-    built: { files: read("tar-files"), control: read("built-control"), conffiles: read("built-conffiles") }
+    built: { files: read("tar-files"), dirs: read("built-dirs"), control: read("built-control"), conffiles: read("built-conffiles") }
   };
 }
 
@@ -178,8 +182,13 @@ describe("Module: hostClock", () => {
       const order = ["download systemd-timesyncd=247.3-7+deb11u5", "dpkg-query -L systemd-timesyncd", "tar -C / --no-recursion -cf", "dpkg-deb --build", "-o Dpkg::Options::=--force-confold install chrony"].map(s => r.log.indexOf(s));
       expect(order.every(i => i >= 0)).to.equal(true);
       expect([...order].sort((a, b) => a - b)).to.deep.equal(order);
-      // Every file and folder dpkg installed, without "/." and diversion notes
-      expect(r.built.files).to.equal("etc\netc/systemd\netc/systemd/timesyncd.conf\nlib/systemd/systemd-timesyncd\n");
+      // Every file and folder dpkg installed, without "/." and diversion notes.
+      // A folder with files under it is made as a folder, never copied: on a
+      // merged-/usr box (the Debian 11 installer's default) /lib is a link
+      // to /usr/lib, and a copied link breaks the files under it.
+      expect(r.built.dirs).to.equal(".\n./etc\n./etc/systemd\n./lib\n./lib/systemd\n");
+      expect(r.built.files).to.equal("etc/systemd/timesyncd.conf\nlib/systemd/systemd-timesyncd\n");
+      expect(r.log).to.match(/stat -L -c %u:%g %a \/lib\n/);
       // Its control data without what only an installed package has
       expect(r.built.control).to.equal("Package: systemd-timesyncd\nPriority: optional\nVersion: 247.3-7+deb11u5\nDescription: minimal NTP client\n a longer description\n");
       expect(r.built.conffiles).to.equal("/etc/systemd/timesyncd.conf\n");
