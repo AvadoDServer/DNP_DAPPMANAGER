@@ -47,7 +47,11 @@ const READ_SCRIPT = [
 //    11's security archive answers 404 since its support ended), nothing
 //    but the hardware clock changes;
 // 2. the time service in use is saved (its .deb, in /var/cache/avado-clockfix)
-//    before it is replaced; when it can't be, chrony is not installed;
+//    before it is replaced. Debian's mirror keeps only the newest version of
+//    a release (of systemd-timesyncd 247.3-7 only +deb11u5; +deb11u2 and
+//    +deb11u6 to u8, found on customer boxes, answer 404), so an older or a
+//    security version is built from its installed files instead, as
+//    dpkg-repack does. When neither works, chrony is not installed;
 // 3. chronyd that does not start is tried once without its syscall filter
 //    (Debian's "-F 1", which some kernels can't load);
 // The hardware clock goes to UTC first, and the kernel's timezone offset to 0
@@ -96,6 +100,26 @@ restore() {
   fail "$1; NO TIME SERVICE RUNS: the one from before could not be started again"
 }
 unfinished() { printf '%s\\n' "$1" | grep -q "dpkg was interrupted"; }
+# PKG VERSION: the way back built from what dpkg installed, as dpkg-repack
+# does (the package's files as they are now, its control data and maintainer
+# scripts), for a version no longer on the Debian mirror
+repack() {
+  W="$BACK/work"; R="$W/root"; deb="$BACK/\${1}_\${2}_rebuilt.deb"
+  rm -rf "$W"; mkdir -p "$R/DEBIAN" || return 1
+  dpkg-query -L "$1" 2>/dev/null | awk '/^\\// && $0 != "/." { print substr($0, 2) }' > "$W/files"
+  if [ -s "$W/files" ] \\
+    && tar -C / --no-recursion -cf "$W/data.tar" -T "$W/files" 2>/dev/null \\
+    && tar -C "$R" -xpf "$W/data.tar" 2>/dev/null \\
+    && dpkg-query -s "$1" 2>/dev/null | awk '/^[^ ]/ { skip = ($0 ~ /^(Status|Conffiles|Config-Version):/) } !skip' > "$R/DEBIAN/control" \\
+    && dpkg-query -W -f='\${Conffiles}\\n' "$1" 2>/dev/null | awk 'NF == 2 { print $1 }' > "$R/DEBIAN/conffiles"; then
+    [ -s "$R/DEBIAN/conffiles" ] || rm -f "$R/DEBIAN/conffiles"
+    for x in preinst postinst prerm postrm config templates triggers shlibs symbols md5sums; do
+      for f in /var/lib/dpkg/info/"$1".$x /var/lib/dpkg/info/"$1":*.$x; do [ -f "$f" ] && cp -p "$f" "$R/DEBIAN/$x"; done
+    done
+    timeout 120 dpkg-deb --build "$R" "$deb" >/dev/null 2>&1 && [ "$(dpkg-deb -f "$deb" Package)" = "$1" ] && [ "$(dpkg-deb -f "$deb" Version)" = "$2" ] && { rm -rf "$W"; return 0; }
+  fi
+  rm -rf "$W"; rm -f "$deb"; return 1
+}
 out=$($APT --download-only install chrony 2>&1); rc=$?
 finished=no
 if [ $rc -ne 0 ] && unfinished "$out"; then
@@ -120,7 +144,7 @@ for p in systemd-timesyncd:systemd-timesyncd ntp:ntp openntpd:openntpd; do
   pkg=\${p%%:*}; svc=\${p#*:}
   dpkg-query -W -f='\${Status}' "$pkg" 2>/dev/null | grep -q "ok installed" || continue
   v=$(dpkg-query -W -f='\${Version}' "$pkg")
-  (cd "$BACK" && timeout 120 apt-get -q download "$pkg=$v" >/dev/null 2>&1) || fail "the time service in use ($pkg $v) could not be saved for a way back, so chrony was not installed"
+  (cd "$BACK" && timeout 120 apt-get -q download "$pkg=$v" >/dev/null 2>&1) || repack "$pkg" "$v" || fail "the time service in use ($pkg $v) could not be saved for a way back, so chrony was not installed"
   echo "$svc" >> "$BACK/services"
 done
 out=$($APT install chrony 2>&1); rc=$?
