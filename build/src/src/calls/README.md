@@ -449,6 +449,12 @@ finishes it first (`dpkgFinished`), as a unit of the host's systemd
 cut off again when it restarts Docker. When that takes longer than 5 minutes
 it keeps running and the fix says to try again.
 
+Before chrony replaces it, the time service in use is saved as a way back
+(`/var/cache/avado-clockfix`). Debian's mirror keeps only the newest version
+of a release, so the version on most boxes can't be downloaded again; it is
+then rebuilt from its installed files, as dpkg-repack does
+(`<package>_<version>_rebuilt.deb`).
+
 ```
 {
   message, // "Clock: the built-in clock is set correctly; chrony keeps the time now"

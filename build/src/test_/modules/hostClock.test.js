@@ -49,7 +49,30 @@ function runFixScript(state) {
   *) exit 0;;
 esac`
   );
-  tool("dpkg-query", `case "$*" in *Status*) printf "install ok installed";; *Version*) printf "247.3-7+deb11u5";; esac`);
+  tool(
+    "dpkg-query",
+    `case "$*" in
+  "-L "*) printf '/.\\n/etc\\n/etc/systemd\\n/etc/systemd/timesyncd.conf\\n/lib\\n/lib/systemd\\n/lib/systemd/systemd-timesyncd\\ndiverted by other to: /usr/x\\n';;
+  "-s "*) printf 'Package: systemd-timesyncd\\nStatus: install ok installed\\nPriority: optional\\nVersion: 247.3-7+deb11u5\\nConffiles:\\n /etc/systemd/timesyncd.conf 0123\\n /etc/old.conf 4567 obsolete\\nDescription: minimal NTP client\\n a longer description\\n';;
+  *Conffiles*) printf ' /etc/systemd/timesyncd.conf 0123\\n /etc/old.conf 4567 obsolete\\n';;
+  *Status*) printf "install ok installed";;
+  *Version*) printf "247.3-7+deb11u5";;
+esac`
+  );
+  // The way back built from the installed files (when its version is no
+  // longer on the mirror): what went into it is kept for the test to read
+  tool("tar", `case "$4" in -cf) cp "$7" ${flag("tar-files")}; : > "$5";; esac; exit 0`);
+  // The host's folders: /lib is a link to /usr/lib on a merged-/usr system
+  tool("stat", 'echo "0:0 755"');
+  tool("chown", "exit 0");
+  tool("chmod", "exit 0");
+  tool(
+    "dpkg-deb",
+    `case "$1" in
+  --build) ${state.repackFails ? "exit 2" : `cp "$2/DEBIAN/control" ${flag("built-control")}; cp "$2/DEBIAN/conffiles" ${flag("built-conffiles")} 2>/dev/null; (cd "$2" && find . -type d ! -path ./DEBIAN | sort) > ${flag("built-dirs")}; : > "$3"; exit 0`};;
+  -f) case "$3" in Package) echo systemd-timesyncd;; Version) echo 247.3-7+deb11u5;; esac;;
+esac`
+  );
   tool("dpkg", `case "$1" in -r) rm -f ${flag("chrony-active")};; -i) : ;; esac; exit 0`);
   // The host's systemd runs "dpkg --configure -a" as a unit. After 5 minutes
   // timeout ends the wait (124) and the unit goes on. While dpkg runs apt
@@ -80,7 +103,15 @@ esac`
   const script = hostClock.FIX_SCRIPT.replace(/^export PATH=.*$/m, `export PATH=${bin}:/usr/bin:/bin`).replace("BACK=/var/cache/avado-clockfix", `BACK=${dir}/back`);
   const res = spawnSync("sh", ["-c", script], { encoding: "utf8" });
   const isOn = name => fs.existsSync(flag(name));
-  return { out: res.stdout, log: fs.readFileSync(log, "utf8"), chrony: isOn("chrony-active"), timesyncd: isOn("timesyncd-active") };
+  const read = name => (isOn(name) ? fs.readFileSync(flag(name), "utf8") : null);
+  return {
+    out: res.stdout,
+    log: fs.readFileSync(log, "utf8"),
+    chrony: isOn("chrony-active"),
+    timesyncd: isOn("timesyncd-active"),
+    back: isOn("back") ? fs.readdirSync(flag("back")).sort() : [],
+    built: { files: read("tar-files"), dirs: read("built-dirs"), control: read("built-control"), conffiles: read("built-conffiles") }
+  };
 }
 
 describe("Module: hostClock", () => {
@@ -144,14 +175,49 @@ describe("Module: hostClock", () => {
       expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL could not download chrony (apt-get exit code 1), nothing else was changed"]);
     });
 
-    it("the time service in use can't be saved for a way back: chrony is not installed", () => {
+    it("the time service's version is no longer on the mirror: the way back is built from its installed files, then chrony is installed", () => {
+      // Most boxes: of systemd-timesyncd 247.3-7 only +deb11u5 is on deb.debian.org
       const r = runFixScript({ synced: true, apt: "ok", saveFails: true });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY INSTALLED SYNCED"]);
+      const order = ["download systemd-timesyncd=247.3-7+deb11u5", "dpkg-query -L systemd-timesyncd", "tar -C / --no-recursion -cf", "dpkg-deb --build", "-o Dpkg::Options::=--force-confold install chrony"].map(s => r.log.indexOf(s));
+      expect(order.every(i => i >= 0)).to.equal(true);
+      expect([...order].sort((a, b) => a - b)).to.deep.equal(order);
+      // Every file and folder dpkg installed, without "/." and diversion notes.
+      // A folder with files under it is made as a folder, never copied: on a
+      // merged-/usr box (the Debian 11 installer's default) /lib is a link
+      // to /usr/lib, and a copied link breaks the files under it.
+      expect(r.built.dirs).to.equal(".\n./etc\n./etc/systemd\n./lib\n./lib/systemd\n");
+      expect(r.built.files).to.equal("etc/systemd/timesyncd.conf\nlib/systemd/systemd-timesyncd\n");
+      expect(r.log).to.match(/stat -L -c %u:%g %a \/lib\n/);
+      // Its control data without what only an installed package has
+      expect(r.built.control).to.equal("Package: systemd-timesyncd\nPriority: optional\nVersion: 247.3-7+deb11u5\nDescription: minimal NTP client\n a longer description\n");
+      expect(r.built.conffiles).to.equal("/etc/systemd/timesyncd.conf\n");
+      expect(r.back).to.deep.equal(["services", "systemd-timesyncd_247.3-7+deb11u5_rebuilt.deb"]);
+      expect(r).to.include({ chrony: true, timesyncd: false });
+    });
+
+    it("chronyd never starts after a rebuilt way back: the rebuilt package is put back", () => {
+      const r = runFixScript({ synced: true, apt: "ok", saveFails: true, chronyStarts: "never" });
+      expect(lines(r.out)).to.deep.equal(["RTC UTC", "CHRONY FAIL chrony was installed but did not start; the time service from before was put back"]);
+      expect(r.log).to.match(/dpkg -i .*systemd-timesyncd_247\.3-7\+deb11u5_rebuilt\.deb/);
+      expect(r).to.include({ chrony: false, timesyncd: true });
+    });
+
+    it("the time service in use can be neither downloaded nor rebuilt: chrony is not installed", () => {
+      const r = runFixScript({ synced: true, apt: "ok", saveFails: true, repackFails: true });
       expect(lines(r.out)).to.deep.equal([
         "RTC UTC",
         "CHRONY FAIL the time service in use (systemd-timesyncd 247.3-7+deb11u5) could not be saved for a way back, so chrony was not installed",
       ]);
       expect(r.log).to.not.match(/force-confold install chrony/);
+      expect(r.back).to.deep.equal([]);
       expect(r).to.include({ chrony: false, timesyncd: true });
+    });
+
+    it("a version still on the mirror is downloaded, not rebuilt", () => {
+      const r = runFixScript({ synced: true, apt: "ok" });
+      expect(r.log).to.not.include("dpkg-deb");
+      expect(r.back).to.deep.equal(["services", "systemd-timesyncd_247.3-7+deb11u5_amd64.deb"]);
     });
 
     it("chronyd starts only without its syscall filter: tried once with -F 0", () => {
