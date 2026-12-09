@@ -1,6 +1,6 @@
 const expect = require("chai").expect;
 const proxyquire = require("proxyquire");
-const { parseHostOutput, HOST_SCRIPT, HOST_TIMEOUT, hostCommandArgs } = require("modules/diagnostics/host");
+const { parseHostOutput, HOST_SCRIPT, HOST_TIMEOUT, hostCommandArgs, CLOCK_LINES } = require("modules/diagnostics/host");
 
 // HAND-WRITTEN sample of the host script's output, from the formats of
 // /proc/uptime, /proc/loadavg, /proc/meminfo, /etc/os-release, df -kP,
@@ -436,17 +436,39 @@ describe("Module: diagnostics/host", () => {
       ].join("\n");
     // the first entry 2 s after boot, read off the fast clock; the last one 6 min in, after network time
     let c = parseHostOutput(out(entry(BOOT_US + FAST_US + 2e6, 2e6), entry(BOOT_US + 360e6, 360e6)), now).host.clock;
-    expect(c).to.deep.equal({ offsetAtBootSeconds: 3120, rtcLocal: true, synced: true, timeDaemon: "systemd-timesyncd" });
+    expect(c).to.deep.equal({ offsetAtBootSeconds: 3120, rtcLocal: true, synced: true, timeDaemon: "systemd-timesyncd", unfinishedInstall: [], restartsApps: false });
     // a clock that started 90 s slow, hardware clock in UTC, not synced (yet)
     c = parseHostOutput(out(entry(BOOT_US - 90e6 + 2e6, 2e6), entry(BOOT_US + 360e6, 360e6), "UTC", false, "chronyd"), now).host.clock;
-    expect(c).to.deep.equal({ offsetAtBootSeconds: -90, rtcLocal: false, synced: null, timeDaemon: "chronyd" });
+    expect(c).to.deep.equal({ offsetAtBootSeconds: -90, rtcLocal: false, synced: null, timeDaemon: "chronyd", unfinishedInstall: [], restartsApps: false });
     // never stepped
     c = parseHostOutput(out(entry(BOOT_US + 2e6, 2e6), entry(BOOT_US + 360e6, 360e6)), now).host.clock;
     expect(c.offsetAtBootSeconds).to.equal(0);
     // no journal: offset unknown
     c = parseHostOutput(out("", "", "LOCAL", true, ""), now).host.clock;
-    expect(c).to.deep.equal({ offsetAtBootSeconds: null, rtcLocal: true, synced: true, timeDaemon: null });
+    expect(c).to.deep.equal({ offsetAtBootSeconds: null, rtcLocal: true, synced: true, timeDaemon: null, unfinishedInstall: [], restartsApps: false });
     expect(parseHostOutput(SAMPLE, now).host.clock).to.equal(null);
+  });
+
+  it("clock: lists the packages an interrupted install left half-done, and whether finishing them restarts every app", () => {
+    const base = ["### clockrtc", "0.0 0 0.0", "0", "UTC", "### clocksync", "synced", "### clockdaemon", "systemd-timesyncd"];
+    // a power cut during an apt run left containerd unpacked but not configured (Jessiequeen's box, 2026-12-09)
+    let c = parseHostOutput([...base, "### clockdpkg", "containerd.io", "man-db"].join("\n"), now).host.clock;
+    expect(c.unfinishedInstall).to.deep.equal(["containerd.io", "man-db"]);
+    expect(c.restartsApps).to.equal(true);
+    c = parseHostOutput([...base, "### clockdpkg", "man-db"].join("\n"), now).host.clock;
+    expect(c.unfinishedInstall).to.deep.equal(["man-db"]);
+    expect(c.restartsApps).to.equal(false);
+    // nothing half-done, or an older DAPPMANAGER's output without the section
+    c = parseHostOutput([...base, "### clockdpkg"].join("\n"), now).host.clock;
+    expect(c.unfinishedInstall).to.deep.equal([]);
+    expect(c.restartsApps).to.equal(false);
+    c = parseHostOutput(base.join("\n"), now).host.clock;
+    expect(c.unfinishedInstall).to.deep.equal([]);
+  });
+
+  it("the clock lines ask dpkg for half-done packages", () => {
+    expect(CLOCK_LINES.join("\n")).to.include("### clockdpkg");
+    expect(CLOCK_LINES.join("\n")).to.include("db:Status-Abbrev");
   });
 
   it("no NVMe drive (or an older run): null", () => {

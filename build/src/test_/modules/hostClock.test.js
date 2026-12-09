@@ -333,7 +333,7 @@ describe("Module: hostClock", () => {
         }
       }
     });
-    expect(await m.readClock()).to.deep.equal({ offsetAtBootSeconds: null, rtcLocal: false, synced: null, timeDaemon: "chronyd" });
+    expect(await m.readClock()).to.deep.equal({ offsetAtBootSeconds: null, rtcLocal: false, synced: null, timeDaemon: "chronyd", unfinishedInstall: [], restartsApps: false });
     expect(calls).to.deep.equal(["run --rm --name dappmanager-clock-host", "rm -f dappmanager-clock-host", "run --rm --name dappmanager-clock-host"]);
   });
 });

@@ -39,8 +39,15 @@ const CLOCK_LINES = [
   // synced: systemd-timesyncd leaves a file, chrony says "Leap status : Normal"
   "echo; echo '### clocksync'; for f in /run/systemd/timesync/synchronized; do [ -e \"$f\" ] && echo synced; done; $T chronyc -n tracking 2>/dev/null | grep -q '^Leap status *: Normal' && echo synced",
   // Which program keeps the time (chronyd, systemd-timesyncd or ntpd)
-  "echo; echo '### clockdaemon'; for d in chronyd systemd-timesyncd ntpd; do pidof $d >/dev/null 2>&1 && echo $d; done"
+  "echo; echo '### clockdaemon'; for d in chronyd systemd-timesyncd ntpd; do pidof $d >/dev/null 2>&1 && echo $d; done",
+  // Packages an install cut off by a power cut left half-done (unpacked,
+  // half-configured, ...). Fix the clock finishes them first, and finishing
+  // containerd or Docker restarts every app on the box.
+  "echo; echo '### clockdpkg'; $T dpkg-query -W -f='${db:Status-Abbrev} ${Package}\\n' 2>/dev/null | awk 'substr($1, 2, 1) ~ /[HUFWt]/ { print $2 }'"
 ];
+
+// Finishing one of these restarts Docker, and with it every app
+const RESTARTS_APPS = /^(containerd|containerd\.io|docker\.io|docker-ce|runc)(:.*)?$/;
 
 const HOST_SCRIPT = [
   "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -504,11 +511,16 @@ function parseClock(sections) {
   const synced = lines(sections, "clocksync").some(l => l.trim() === "synced");
   const daemon = lines(sections, "clockdaemon").length;
   if (first === null && last === null && rtc === undefined && !synced && !daemon) return null;
+  const unfinishedInstall = lines(sections, "clockdpkg")
+    .map(l => l.trim())
+    .filter(Boolean);
   return {
     offsetAtBootSeconds: first !== null && last !== null ? Math.round((first - last) / 1e6) : null,
     rtcLocal: rtc === undefined ? null : /^\s*LOCAL\s*$/.test(rtc),
     synced: synced || null,
-    timeDaemon: (lines(sections, "clockdaemon")[0] || "").trim() || null
+    timeDaemon: (lines(sections, "clockdaemon")[0] || "").trim() || null,
+    unfinishedInstall,
+    restartsApps: unfinishedInstall.some(p => RESTARTS_APPS.test(p))
   };
 }
 
