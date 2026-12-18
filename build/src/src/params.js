@@ -21,11 +21,16 @@ module.exports = {
 
   // IPFS parameters
   IPFS: process.env.IPFS_REDIRECT || "my.ipfs.dnp.dappnode.eth",
+  IPFS_API_PORT: 5001,
   IPFS_TIMEOUT: 30 * 1000,
-  // AVADO IPFS nodes that hold every store build (releases.json uploadedTo).
-  // resetIpfsData connects to them after it started IPFS on an empty repo.
+  // A download attempt ends when nothing arrives for this long
+  IPFS_STALL_TIMEOUT: 3 * 60 * 1000,
+  // AVADO IPFS nodes that hold every store build, used until rpc.ava.do has
+  // named the current ones (ipfsHostNodes, see modules/ipfsNode storePeers)
+  // and when none of those answers.
   IPFS_STORE_PEERS: [
-    "/ip4/80.208.229.228/tcp/4001/p2p/12D3KooWBRvd3UZ8rBBHRhAw7uYJSwmpB2b14dx95xtopz7PFhgY"
+    "/ip4/193.77.62.65/tcp/4001/p2p/12D3KooWRzB1bqrouQvRzj6KG8yLMaGBdnabpqGQav5ftEgi2H7F",
+    "/ip4/89.142.199.58/tcp/4001/p2p/12D3KooWE7jVMykmZjKiPh5hXJmAgBinE6LDKchLiQAuyJiixmsY"
   ],
 
   // Web3 parameters

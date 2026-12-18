@@ -1,5 +1,6 @@
 const axios = require("axios");
 const params = require("params");
+const db = require("db");
 const shell = require("utils/shell");
 const logs = require("logs.js")(module);
 
@@ -26,7 +27,7 @@ const HOUR = 60 * 60 * 1000;
 const LOG_LINES = 10;
 const LOG_LINE_MAX = 300;
 
-const apiUrl = path => `http://${params.IPFS}:5001/api/v0/${path}`;
+const apiUrl = path => `http://${params.IPFS}:${params.IPFS_API_PORT}/api/v0/${path}`;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
@@ -56,23 +57,135 @@ async function waitForApi(limitMs = 120 * 1000, everyMs = 3000) {
   }
 }
 
+// db key: the store nodes rpc.ava.do named last
+const STORE_PEERS_KEY = "ipfsStorePeers";
+const MAX_STORE_PEERS = 10;
+// "/ip4/193.77.62.65/tcp/4001/p2p/12D3KooW..."
+const PEER_ADDRESS = /^\/(ip4|ip6|dns|dns4|dns6|dnsaddr)\/[\w.:-]+(\/[\w.-]+)*\/p2p\/[1-9A-HJ-NP-Za-km-z]{40,70}$/;
+
+const validPeers = list =>
+  (Array.isArray(list) ? list : [])
+    .filter(addr => typeof addr === "string" && PEER_ADDRESS.test(addr))
+    .slice(0, MAX_STORE_PEERS);
+
+async function rememberedPeers() {
+  try {
+    return validPeers(await db.get(STORE_PEERS_KEY));
+  } catch (e) {
+    logs.warn(`ipfsNode: cannot read the store nodes: ${e.message}`);
+    return [];
+  }
+}
+
 /**
- * Connects to the AVADO nodes that hold the store's packages
- * (params.IPFS_STORE_PEERS). Without this a new repo finds them through the
- * DHT only, which can take hours for a fresh hash. Best effort.
+ * The AVADO nodes that hold the store's packages: the ones rpc.ava.do named
+ * last, or the built-in list while it has not named any.
+ * @returns {Promise<string[]>} multiaddresses
+ */
+async function storePeers() {
+  const remembered = await rememberedPeers();
+  return remembered.length ? remembered : params.IPFS_STORE_PEERS || [];
+}
+
+/**
+ * Keeps the store nodes of a store.getUpdates answer (`ipfsHostNodes`) and
+ * connects to them when they are new. An empty or unusable list changes
+ * nothing. Never throws.
+ * @param {string[]} list multiaddresses
+ */
+async function rememberStorePeers(list) {
+  const peers = validPeers(list);
+  if (!peers.length) return;
+  if (JSON.stringify(peers) === JSON.stringify(await rememberedPeers())) return;
+  try {
+    await db.set(STORE_PEERS_KEY, peers);
+  } catch (e) {
+    logs.warn(`ipfsNode: cannot keep the store nodes: ${e.message}`);
+    return;
+  }
+  logs.info(`ipfsNode: store nodes are now ${peers.join(", ")}`);
+  nextConnect = 0;
+  ensureStorePeers();
+}
+
+/**
+ * Connects to these nodes, all at once. For one that is connected already
+ * IPFS answers right away.
+ * @returns {Promise<number>} how many answered
+ */
+async function connectTo(addrs) {
+  const results = await Promise.all(
+    addrs.map(async addr => {
+      try {
+        await api(`swarm/connect?arg=${encodeURIComponent(addr)}`, 20 * 1000);
+        return true;
+      } catch (e) {
+        logs.warn(`ipfsNode: cannot connect to ${addr}: ${errorMessage(e)}`);
+        return false;
+      }
+    })
+  );
+  return results.filter(Boolean).length;
+}
+
+const errorMessage = e => ((e.response || {}).data || {}).Message || e.message;
+
+/**
+ * Connects to the AVADO nodes that hold the store's packages (storePeers),
+ * and to the built-in ones when none of them answers. Without this IPFS finds
+ * them through the DHT only, which can take hours for a fresh hash. Best
+ * effort, at most 40 seconds.
  * @returns {Promise<number>} how many answered
  */
 async function connectStorePeers() {
-  let connected = 0;
-  for (const addr of params.IPFS_STORE_PEERS || []) {
-    try {
-      await api(`swarm/connect?arg=${encodeURIComponent(addr)}`, 20 * 1000);
-      connected++;
-    } catch (e) {
-      logs.warn(`ipfsNode: cannot connect to ${addr}: ${e.message}`);
-    }
+  const peers = await storePeers();
+  const connected = await connectTo(peers);
+  if (connected) return connected;
+  return connectTo((params.IPFS_STORE_PEERS || []).filter(addr => !peers.includes(addr)));
+}
+
+// No new connectStorePeers from ensureStorePeers before this time (seconds of
+// process.uptime, which a clock that is set does not move)
+const CONNECT_EVERY = 10;
+let nextConnect = 0;
+let connecting = false;
+
+/**
+ * Makes sure IPFS is connected to the store nodes, in the background: before
+ * a download, which does not wait for it. IPFS forgets the connection when it
+ * restarts or the line drops, so this is asked often; it does something once
+ * in 10 seconds at most.
+ */
+function ensureStorePeers() {
+  if (connecting || process.uptime() < nextConnect) return;
+  connecting = true;
+  connectStorePeers()
+    .catch(e => logs.warn(`ipfsNode: cannot connect to the store nodes: ${e.message}`))
+    .then(() => {
+      connecting = false;
+      nextConnect = process.uptime() + CONNECT_EVERY;
+    });
+}
+
+/**
+ * At DAPPMANAGER start: connects to the store nodes once IPFS answers. After
+ * a power cut IPFS can need a few minutes.
+ */
+async function connectStorePeersAtStart() {
+  if (await waitForApi(10 * 60 * 1000)) ensureStorePeers();
+}
+
+/**
+ * @returns {Promise<number|null>} bytes IPFS has received from other nodes
+ * since it started, null when unknown
+ */
+async function bytesReceived() {
+  try {
+    const { DataReceived } = await api("bitswap/stat", 5 * 1000);
+    return Number.isFinite(DataReceived) ? DataReceived : null;
+  } catch (e) {
+    return null;
   }
-  return connected;
 }
 
 /**
@@ -181,6 +294,8 @@ async function readHealth({ now = Date.now() } = {}) {
 function _resetSamples() {
   samples = [];
   missingSince = null;
+  nextConnect = 0;
+  connecting = false;
 }
 
 module.exports = {
@@ -190,8 +305,13 @@ module.exports = {
   DATA_VOLUME_REGEX,
   api,
   waitForApi,
+  storePeers,
+  rememberStorePeers,
   connectStorePeers,
+  ensureStorePeers,
+  connectStorePeersAtStart,
   countPeers,
+  bytesReceived,
   readHealth,
   logLines,
   _resetSamples

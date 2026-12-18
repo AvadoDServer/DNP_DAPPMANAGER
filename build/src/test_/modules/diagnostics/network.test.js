@@ -20,9 +20,6 @@ describe("Module: diagnostics/network", () => {
           })
         }
       },
-      params: {
-        IPFS_STORE_PEERS: [`/ip4/80.208.229.228/tcp/4001/p2p/${STORE_PEER}`]
-      },
       db: { get: async () => "0xnode" },
       "modules/ipfs": { cat: cat || (async () => JSON.stringify({ packages: [] })) },
       "modules/ipfsNode": {
@@ -32,7 +29,8 @@ describe("Module: diagnostics/network", () => {
         api: async () => {
           if (peers instanceof Error) throw peers;
           return { Peers: peers || [] };
-        }
+        },
+        storePeers: async () => [`/ip4/193.77.62.65/tcp/4001/p2p/${STORE_PEER}`]
       },
       "modules/dockerList": { listContainers: async () => [{ name: "teku.avado.dnp.dappnode.eth", version: "0.0.77" }] },
       "./http": { head: head || (async () => 200) }
@@ -117,7 +115,6 @@ describe("Module: diagnostics/network", () => {
     const rpcHang = proxyquire("modules/diagnostics/network", {
       dns: { promises: { lookup: async () => ({}) } },
       jayson: { client: { https: () => ({ request: () => {} }) } },
-      params: { IPFS_STORE_PEERS: [] },
       db: { get: async () => "0xnode" },
       "modules/ipfs": { cat: hang },
       "modules/ipfsNode": { readHealth: hang, api: hang },

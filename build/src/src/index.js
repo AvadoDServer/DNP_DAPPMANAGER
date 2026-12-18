@@ -9,6 +9,7 @@ const { registerHandler } = require("./registerHandler");
 const params = require("./params");
 const db = require("./db");
 const upnpc = require("./modules/upnpc");
+const ipfsNode = require("./modules/ipfsNode");
 const { stringIncludes } = require("utils/strings");
 const express = require('express');
 
@@ -46,6 +47,11 @@ calls.createJWT();
 calls.resetIpfsData
   .recoverInterruptedReset()
   .catch(e => logs.error(`Cannot recover an interrupted IPFS reset: ${e.stack}`));
+
+// IPFS finds new packages right away when it knows the AVADO store nodes
+ipfsNode
+  .connectStorePeersAtStart()
+  .catch(e => logs.error(`Cannot connect IPFS to the store: ${e.stack}`));
 
 // serve local files from FILE_PATH (for JWT, certificates)
 const app = express();

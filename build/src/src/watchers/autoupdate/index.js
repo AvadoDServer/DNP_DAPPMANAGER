@@ -4,6 +4,7 @@
 const calls = require("../../calls");
 const ipfs = require("../../modules/ipfs");
 const dockerList = require("../../modules/dockerList");
+const ipfsNode = require("../../modules/ipfsNode");
 const semver = require('semver');
 const db = require("../../db");
 const logs = require("logs.js")(module);
@@ -45,7 +46,8 @@ const monitorUpdates = async () => {
 
         if (response && response.result) {
             // get the store hash & download the the store from IPFS
-            const hash = JSON.parse(response.result).hash;
+            const { hash, ipfsHostNodes } = JSON.parse(response.result);
+            await ipfsNode.rememberStorePeers(ipfsHostNodes);
             const store = await ipfs.cat(hash).then(JSON.parse);
 
             // get list of packages to upgrade

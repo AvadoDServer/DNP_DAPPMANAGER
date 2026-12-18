@@ -1,7 +1,7 @@
 const ipfs = require("modules/ipfs");
 const db = require("../db");
 
-const maxLenght = 100e3; // Limit manifest size to ~100KB
+const maxLength = 100e3; // Limit manifest size to ~100KB
 
 /**
  * Handles the download of a JSON DNP manifest.
@@ -31,7 +31,7 @@ async function downloadManifest(hash) {
    * 2. Cat stream to file system
    * - Make sure the path is correct and the parent folder exist or is created
    */
-  const manifestString = await ipfs.cat(hash, { maxLenght });
+  const manifestString = await ipfs.cat(hash, { maxLength });
 
   /**
    * 3. Validate downloaded image
