@@ -287,7 +287,7 @@ No arguments. Empties the IPFS data volume and starts IPFS on a new repo.
    counts as started only when its container is then in state `running`
    (`restarting` or `created` are a failed start, also when the API answered
    once). Then it connects to the AVADO store nodes
-   (`params.IPFS_STORE_PEERS`, best effort) and counts the peers.
+   (`ipfsNode.storePeers`, best effort) and counts the peers.
 
 **IPFS container missing** (with the compose file in place): the call does not
 refuse. It empties the volume compose uses for it

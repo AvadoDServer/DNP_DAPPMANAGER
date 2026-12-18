@@ -2,6 +2,7 @@ const proxyquire = require("proxyquire");
 const expect = require("chai").expect;
 const sinon = require("sinon");
 const operations = require("modules/operations");
+const params = require("params");
 
 describe("Module: ipfsNode and call getIpfsHealth", function() {
   const CONTAINER = "DAppNodeCore-ipfs.dnp.dappnode.eth";
@@ -17,7 +18,7 @@ describe("Module: ipfsNode and call getIpfsHealth", function() {
       }
     ]);
 
-  function setup({ inspect, logs = "", axiosPost } = {}) {
+  function setup({ inspect, logs = "", axiosPost, stored = {}, db } = {}) {
     const commands = [];
     const shell = sinon.stub().callsFake(async cmd => {
       commands.push(cmd);
@@ -31,7 +32,13 @@ describe("Module: ipfsNode and call getIpfsHealth", function() {
     });
     const ipfsNode = proxyquire("modules/ipfsNode", {
       "utils/shell": shell,
-      axios: { post: axiosPost || sinon.stub().rejects(Error("down")) }
+      axios: { post: axiosPost || sinon.stub().rejects(Error("down")) },
+      db: db || {
+        get: async key => stored[key],
+        set: async (key, value) => {
+          stored[key] = value;
+        }
+      }
     });
     ipfsNode._resetSamples();
     return { ipfsNode, shell, commands };
@@ -137,19 +144,112 @@ describe("Module: ipfsNode and call getIpfsHealth", function() {
   it("connectStorePeers counts the nodes that answered; countPeers reads swarm/peers", async () => {
     const post = sinon.stub().callsFake(async url => {
       if (url.includes("swarm/connect")) {
-        expect(url).to.include(encodeURIComponent("/ip4/80.208.229.228/tcp/4001/p2p/"));
         return { data: { Strings: ["connect ... success"] } };
       }
       if (url.endsWith("swarm/peers")) return { data: { Peers: [{}, {}, {}] } };
       throw Error(url);
     });
     const t = setup({ axiosPost: post });
-    expect(await t.ipfsNode.connectStorePeers()).to.equal(1);
+    expect(await t.ipfsNode.connectStorePeers()).to.equal(2);
     expect(await t.ipfsNode.countPeers()).to.equal(3);
 
     const t2 = setup({ axiosPost: sinon.stub().rejects(Error("down")) });
     expect(await t2.ipfsNode.connectStorePeers()).to.equal(0);
     expect(await t2.ipfsNode.countPeers()).to.equal(null);
+  });
+
+  describe("store nodes", () => {
+    const builtin = params.IPFS_STORE_PEERS;
+    const named = ["/ip4/5.6.7.8/tcp/4001/p2p/12D3KooWPnKoHeerd5zpudzy1KJE2DV7HCAPcgdB2KvTjpedtYY1"];
+    const flush = () => new Promise(resolve => setTimeout(resolve, 5));
+
+    // Connects to the addresses in `up`, refuses the others
+    function swarm(up) {
+      const asked = [];
+      const post = sinon.stub().callsFake(async url => {
+        const addr = decodeURIComponent(url.split("swarm/connect?arg=")[1] || "");
+        if (!addr) throw Error(url);
+        asked.push(addr);
+        if (!up.includes(addr)) throw Error("dial failed");
+        return { data: { Strings: [] } };
+      });
+      return { post, asked };
+    }
+
+    it("the built-in list names the store hosts of today, not the one AVADO gave up", () => {
+      expect(builtin.map(a => a.split("/")[2])).to.deep.equal(["193.77.62.65", "89.142.199.58"]);
+    });
+
+    it("uses the built-in list until rpc.ava.do has named some", async () => {
+      const stored = {};
+      const t = setup({ stored });
+      expect(await t.ipfsNode.storePeers()).to.deep.equal(builtin);
+      await t.ipfsNode.rememberStorePeers(named);
+      expect(await t.ipfsNode.storePeers()).to.deep.equal(named);
+      expect(stored.ipfsStorePeers).to.deep.equal(named);
+    });
+
+    it("an empty or unusable list changes nothing", async () => {
+      const stored = { ipfsStorePeers: named };
+      const t = setup({ stored });
+      for (const bad of [undefined, null, [], "x", {}, [1, null], ["http://evil"], [`${named[0]}&arg=x`], [`${named[0]}\n`]]) {
+        await t.ipfsNode.rememberStorePeers(bad);
+        expect(await t.ipfsNode.storePeers()).to.deep.equal(named);
+      }
+    });
+
+    it("the same list is not written again", async () => {
+      const db = { get: async () => named, set: sinon.stub().resolves() };
+      await setup({ db }).ipfsNode.rememberStorePeers(named);
+      sinon.assert.notCalled(db.set);
+    });
+
+    it("a db that fails: the built-in list, no error", async () => {
+      const db = { get: sinon.stub().rejects(Error("disk")), set: sinon.stub().rejects(Error("ENOSPC")) };
+      const { ipfsNode } = setup({ db });
+      await ipfsNode.rememberStorePeers(named);
+      expect(await ipfsNode.storePeers()).to.deep.equal(builtin);
+    });
+
+    it("a new list is connected at once", async () => {
+      const { post, asked } = swarm(named);
+      const t = setup({ axiosPost: post });
+      await t.ipfsNode.rememberStorePeers(named);
+      await flush();
+      expect(asked).to.deep.equal(named);
+    });
+
+    it("falls back to the built-in nodes when none of the named ones answers", async () => {
+      const { post, asked } = swarm([builtin[1]]);
+      const t = setup({ axiosPost: post, stored: { ipfsStorePeers: named } });
+      expect(await t.ipfsNode.connectStorePeers()).to.equal(1);
+      expect(asked).to.deep.equal([...named, ...builtin]);
+    });
+
+    it("ensureStorePeers: in the background, one at a time, not more than once in a while", async () => {
+      let release;
+      const post = sinon.stub().callsFake(() => new Promise(resolve => (release = resolve)));
+      const t = setup({ axiosPost: post, stored: { ipfsStorePeers: named } });
+      expect(t.ipfsNode.ensureStorePeers()).to.equal(undefined);
+      t.ipfsNode.ensureStorePeers();
+      await flush();
+      t.ipfsNode.ensureStorePeers();
+      await flush();
+      sinon.assert.calledOnce(post);
+      release({ data: {} });
+      await flush();
+      t.ipfsNode.ensureStorePeers();
+      await flush();
+      sinon.assert.calledOnce(post);
+    });
+
+    it("bytesReceived: bitswap/stat, null when IPFS does not say", async () => {
+      const post = sinon.stub().resolves({ data: { DataReceived: 262144 } });
+      expect(await setup({ axiosPost: post }).ipfsNode.bytesReceived()).to.equal(262144);
+      expect(post.firstCall.args[0]).to.match(/\/api\/v0\/bitswap\/stat$/);
+      expect(await setup({ axiosPost: sinon.stub().resolves({ data: {} }) }).ipfsNode.bytesReceived()).to.equal(null);
+      expect(await setup().ipfsNode.bytesReceived()).to.equal(null);
+    });
   });
 
   describe("getIpfsHealth", () => {

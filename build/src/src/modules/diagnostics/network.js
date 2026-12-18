@@ -1,6 +1,5 @@
 const dns = require("dns");
 const jayson = require("jayson");
-const params = require("params");
 const db = require("db");
 const ipfs = require("modules/ipfs");
 const ipfsNode = require("modules/ipfsNode");
@@ -66,7 +65,7 @@ const peerIdOf = addr => {
  * @param {function} onError (message) for a part that could not be read
  */
 async function readIpfsStore(onError = () => {}) {
-  const [health, peers] = await Promise.all([
+  const [health, peers, storePeers] = await Promise.all([
     ipfsNode.readHealth().catch(e => {
       onError(`ipfs: ${errorMessage(e)}`);
       return null;
@@ -74,9 +73,10 @@ async function readIpfsStore(onError = () => {}) {
     ipfsNode.api("swarm/peers", IPFS_API_TIMEOUT).catch(e => {
       onError(`ipfs peers: ${errorMessage(e)}`);
       return null;
-    })
+    }),
+    ipfsNode.storePeers()
   ]);
-  const storeIds = (params.IPFS_STORE_PEERS || []).map(peerIdOf).filter(Boolean);
+  const storeIds = storePeers.map(peerIdOf).filter(Boolean);
   const list = peers && Array.isArray(peers.Peers) ? peers.Peers : peers ? [] : null;
   const connectedIds = new Set((list || []).map(p => p && p.Peer));
   const h = health || {};

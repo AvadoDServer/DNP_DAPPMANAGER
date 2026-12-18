@@ -125,7 +125,7 @@ const formatKb = kb => {
  *   removedKb: size of what was deleted (null when it could not be measured)
  *   restarted: IPFS answered within 2 minutes of being started again
  *   peersConnected: IPFS peers at the end (null when unknown)
- *   storePeersConnected: AVADO store nodes connected (params.IPFS_STORE_PEERS)
+ *   storePeersConnected: AVADO store nodes connected (ipfsNode.storePeers)
  */
 const resetIpfsData = async () => {
   if (operations.isRunning("resetIpfsData")) {

@@ -80,9 +80,10 @@ describe("Module: diagnostics/clients", () => {
 
   it("an execution client: eth_syncing, eth_blockNumber, net_peerCount", async () => {
     const url = "http://172.33.0.30:8545";
+    const block = age => ({ number: "0x1000", timestamp: `0x${(Math.floor(Date.now() / 1000) - age).toString(16)}` });
     const routes = {
       [`RPC ${url} eth_syncing`]: { currentBlock: "0x1000", highestBlock: "0x2000", startingBlock: "0x0" },
-      [`RPC ${url} eth_blockNumber`]: "0x1000",
+      [`RPC ${url} eth_getBlockByNumber`]: block(5),
       [`RPC ${url} net_peerCount`]: "0x19",
       [`RPC ${url} web3_clientVersion`]: "Nethermind/v1.30.0"
     };
@@ -101,6 +102,12 @@ describe("Module: diagnostics/clients", () => {
     ({ clients } = load(routes));
     r = await clients.probeClient(client, container({ ip: "172.33.0.30" }));
     expect(r.api.syncing).to.deep.equal({ currentBlock: 4096, highestBlock: 4096, startingBlock: null, synced: true });
+
+    // "not syncing" before it has caught up: the last block is old
+    routes[`RPC ${url} eth_getBlockByNumber`] = block(600);
+    ({ clients } = load(routes));
+    r = await clients.probeClient(client, container({ ip: "172.33.0.30" }));
+    expect(r.api.syncing).to.deep.equal({ currentBlock: 4096, highestBlock: null, startingBlock: null, synced: false });
   });
 
   it("a validator app: reachable when its keymanager answers", async () => {

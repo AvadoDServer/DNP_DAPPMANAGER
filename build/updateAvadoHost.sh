@@ -5,19 +5,21 @@
 # We do this by first adding this script to /etc/rc.local and rebooting.
 # This way this scripts really runs on the host without using docker sockets.
 
-# Wait for any other dpkg process holding the lock
+# Nobody answers questions here
+export DEBIAN_FRONTEND=noninteractive
+
+# Wait for any other dpkg process holding the lock, 5 minutes at most: the
+# DAPPMANAGER starts only after this script. Fails when it is still held.
 lock_wait () {
-  while lsof /var/lib/dpkg/lock >/dev/null 2>&1 ; do
-    sleep 1
-  done
-  while lsof /var/lib/apt/lists/lock >/dev/null 2>&1 ; do
-    sleep 1
-  done
-  if [ -f /var/log/unattended-upgrades/unattended-upgrades.log ]; then
-    while lsof /var/log/unattended-upgrades/unattended-upgrades.log >/dev/null 2>&1 ; do
+  local until=$((SECONDS + 300))
+  local file
+  for file in /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/log/unattended-upgrades/unattended-upgrades.log; do
+    [ -f "${file}" ] || continue
+    while lsof "${file}" >/dev/null 2>&1 ; do
+      [ "${SECONDS}" -lt "${until}" ] || return 1
       sleep 1
     done
-  fi
+  done
 }
 
 LOGFILE=/root/update/log.txt
@@ -51,8 +53,11 @@ DOCKER_VERSION=$(docker --version | sed -n "s/Docker version \([0-9\.]*\),.*/\1/
 DEBIAN_CODENAME=$(lsb_release -c | cut -d ":" -f 2 | xargs) # buster or bullseye
 
 echo -n "Check Docker update: " | tee -a ${LOGFILE}
-lock_wait
 if dpkg --compare-versions "${DOCKER_VERSION}" "lt" "20.10.17"; then
+    if ! lock_wait; then
+        echo "another installation is running, trying again at the next start" | tee -a ${LOGFILE}
+        exit 0
+    fi
     echo "current docker version: ${DOCKER_VERSION}" | tee -a ${LOGFILE}
     echo "Update required. Updating" | tee -a ${LOGFILE}
     # Docker publishes no 20.10 packages for bookworm or newer; the bullseye ones install there.
@@ -65,10 +70,10 @@ if dpkg --compare-versions "${DOCKER_VERSION}" "lt" "20.10.17"; then
     for pack in containerd.io_*.deb docker-ce_*.deb docker-ce-cli_*.deb; do #sequence is important
         echo "--> Installing ${pack}" | tee -a ${LOGFILE}
         lock_wait
-        dpkg -i ${pack} 2>&1 | tee -a ${LOGFILE}
+        dpkg --force-confdef --force-confold -i ${pack} 2>&1 | tee -a ${LOGFILE}
         echo "--> Configuring"
         lock_wait
-        dpkg --configure -a 2>&1 | tee -a ${LOGFILE}
+        dpkg --force-confdef --force-confold --configure -a 2>&1 | tee -a ${LOGFILE}
     done
     popd
     echo "--> Update finished." | tee -a ${LOGFILE}

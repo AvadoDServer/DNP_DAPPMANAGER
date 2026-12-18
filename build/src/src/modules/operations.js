@@ -14,11 +14,10 @@ const logs = require("logs.js")(module);
 const running = new Map();
 let seq = 0;
 
-// An install is not counted as running any more after this long: an IPFS
-// download that stalls after its first chunk never times out, and it would
-// otherwise block resetIpfsData until the DAPPMANAGER restarts. The longest
-// legitimate install is a multi-GB image over a slow line plus loading it
-// into Docker on a busy disk; two hours leaves room for that.
+// An install is not counted as running any more after this long, so that one
+// that hangs does not block resetIpfsData until the DAPPMANAGER restarts. The
+// longest legitimate install is a multi-GB image over a slow line plus loading
+// it into Docker on a busy disk; two hours leaves room for that.
 const MAX_AGE = { installPackage: 2 * 60 * 60 * 1000 };
 
 const IPFS_ID = "ipfs.dnp.dappnode.eth";

@@ -1,6 +1,10 @@
 const Web3 = require("web3");
 
 const MIN_BLOCK_DIFF_SYNC = 60;
+// A client answers "not syncing" before it has caught up too (right after its
+// start, or while it waits for the consensus client). It is synced only when
+// its last block is recent; DAppNode uses the same 3 minutes.
+const MAX_BLOCK_AGE = 3 * 60; // seconds
 
 /**
  * Returns a chain data object for an [ethereum] API
@@ -21,10 +25,11 @@ async function ethereum({ name, api }) {
   const res = { name };
   try {
     const web3 = new Web3(api);
-    const [syncing, blockNumber] = await Promise.all([
+    const [syncing, block] = await Promise.all([
       web3.eth.isSyncing(),
-      web3.eth.getBlockNumber()
+      web3.eth.getBlock("latest")
     ]);
+    const { number, timestamp } = block || { number: 0, timestamp: 0 };
     if (
       syncing &&
       syncing.highestBlock - syncing.currentBlock > MIN_BLOCK_DIFF_SYNC
@@ -43,9 +48,14 @@ async function ethereum({ name, api }) {
         )}`;
         res.progress = syncing.currentBlock / syncing.highestBlock;
       }
+    } else if (Date.now() / 1000 - timestamp > MAX_BLOCK_AGE) {
+      res.syncing = true;
+      res.message = number
+        ? `Waiting for new blocks, the last one is #${number}`
+        : "Waiting to start syncing";
     } else {
       res.syncing = false;
-      res.message = "Synced #" + blockNumber;
+      res.message = "Synced #" + number;
     }
   } catch (e) {
     res.message = e.message;

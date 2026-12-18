@@ -38,6 +38,10 @@ describe("Watcher: autoupdate", () => {
     "@noCallThru": true,
     listContainers: async () => installed
   };
+  const ipfsNode = {
+    "@noCallThru": true,
+    rememberStorePeers: sinon.stub().resolves()
+  };
   // No autoupdate key stored: autoupdate is on
   const db = { "@noCallThru": true, get: async () => undefined };
   const jayson = {
@@ -46,7 +50,7 @@ describe("Watcher: autoupdate", () => {
       https: function() {
         return {
           request: (method, params, callback) =>
-            callback(null, { result: JSON.stringify({ hash: storeHash }) })
+            callback(null, { result: JSON.stringify({ hash: storeHash, ipfsHostNodes: ["/ip4/1.2.3.4"] }) })
         };
       }
     }
@@ -69,6 +73,7 @@ describe("Watcher: autoupdate", () => {
       "../../calls": calls,
       "../../modules/ipfs": ipfs,
       "../../modules/dockerList": dockerList,
+      "../../modules/ipfsNode": ipfsNode,
       "../../db": db,
       jayson,
       "logs.js": logs
@@ -124,6 +129,14 @@ describe("Watcher: autoupdate", () => {
 
   const teku = "teku.avado.dnp.dappnode.eth";
   const nimbus = "nimbus.avado.dnp.dappnode.eth";
+
+  it("keeps the store nodes rpc.ava.do names, before it fetches the store", async () => {
+    installed = [];
+    ipfsNode.rememberStorePeers.resetHistory();
+    await runWatcher();
+    sinon.assert.calledOnce(ipfsNode.rememberStorePeers);
+    sinon.assert.calledWithExactly(ipfsNode.rememberStorePeers, ["/ip4/1.2.3.4"]);
+  });
 
   it("updates a running package", async () => {
     installed = [pkg(teku, "running")];
