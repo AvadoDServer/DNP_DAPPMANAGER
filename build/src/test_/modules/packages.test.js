@@ -69,12 +69,17 @@ describe("Util: package install / download", () => {
 
   // fs .writeFileSync, .existsSync, .unlinkSync
   const fsWriteFileSpy = sinon.spy();
+  const fsRenameSpy = sinon.spy();
   const fsExistsSyncSpy = sinon.spy();
   const fsUnlinkSpy = sinon.spy();
   const fs = {
     writeFile: async (data, path, callback) => {
       fsWriteFileSpy(data, path);
       callback(null, "great success");
+    },
+    rename: (from, to, callback) => {
+      fsRenameSpy(from, to);
+      callback(null);
     },
     existsSync: async path => {
       fsExistsSyncSpy(path);
@@ -118,16 +123,18 @@ describe("Util: package install / download", () => {
     // fsWriteFileSpy - DockerCompose, DOCKERCOMPOSE_PATH
     it("fs.writeFileSync should be called FIRST with DockerCompose, MANIFEST_PATH", () => {
       expect(fsWriteFileSpy.getCalls()[0].args).to.deep.equal([
-        MANIFEST_PATH,
+        `${MANIFEST_PATH}.new`,
         Manifest
       ]);
+      expect(fsRenameSpy.getCalls()[0].args).to.deep.equal([`${MANIFEST_PATH}.new`, MANIFEST_PATH]);
     });
 
     it("fs.writeFileSync should be called SECOND with DockerCompose, DOCKERCOMPOSE_PATH", () => {
       expect(fsWriteFileSpy.getCalls()[1].args).to.deep.equal([
-        DOCKERCOMPOSE_PATH,
+        `${DOCKERCOMPOSE_PATH}.new`,
         DockerCompose
       ]);
+      expect(fsRenameSpy.getCalls()[1].args).to.deep.equal([`${DOCKERCOMPOSE_PATH}.new`, DOCKERCOMPOSE_PATH]);
     });
 
     // downloadImageSpy - IMAGE_HASH, IMAGE_PATH
