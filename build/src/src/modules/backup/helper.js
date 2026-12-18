@@ -854,15 +854,25 @@ async function restoreItem(item, write) {
   try {
     await write(item.dst);
   } catch (e) {
+    log(`restoring ${item.name} stopped halfway: ${e.message}`);
+    let err;
     try {
       if (!item.aside) throw Error("nothing was moved aside");
       for (const rel of entriesOf(item.dst, item.only)) fs.rmSync(path.join(item.dst, rel), { recursive: true, force: true });
       for (const rel of before) move(path.join(item.aside, rel), path.join(item.dst, rel));
+      err = new JobError(
+        "restoreStopped",
+        "The restore stopped halfway. Your app is back as it was. Check the backup disk and its cable, or choose an older backup."
+      );
     } catch (e2) {
       log(`could not undo the restore: ${e2.message}`);
-      e.halfRestored = true;
+      err = new JobError(
+        "halfRestored",
+        "The restore stopped halfway, and the files from before could not be put back. Do not start this app. Ask AVADO support for help."
+      );
+      err.halfRestored = true;
     }
-    throw e;
+    throw err;
   }
 }
 

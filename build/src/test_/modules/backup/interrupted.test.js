@@ -192,7 +192,8 @@ describe("Backup: interrupted jobs", () => {
           throw Error("input/output error");
         })
         .catch(e => (error = e));
-      expect(error.message).to.include("input/output error");
+      expect(error.message).to.match(/^The restore stopped halfway\. Your app is back as it was\./);
+      expect(error.message).to.not.include("input/output error");
       expect(error.halfRestored).to.equal(undefined);
       expect(read("settings.json")).to.equal("now");
       expect(read("data-mainnet/validator/now")).to.equal("now");
@@ -210,6 +211,7 @@ describe("Backup: interrupted jobs", () => {
         })
         .catch(e => (error = e));
       expect(error.halfRestored).to.equal(true);
+      expect(error.message).to.match(/stopped halfway.*Do not start this app/);
     });
   });
 });
