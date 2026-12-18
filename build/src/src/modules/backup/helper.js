@@ -417,6 +417,28 @@ function isDir(p) {
   }
 }
 
+/** The folders on the way to `entries`: "data-mainnet" for "data-mainnet/validator" */
+function foldersTo(entries) {
+  const folders = new Set();
+  for (const rel of entries) for (let d = path.dirname(rel); d !== "."; d = path.dirname(d)) folders.add(d);
+  return [...folders].sort();
+}
+
+/** Owner and mode of a folder; null when it is not there, or is a link */
+function ownerOf(dir) {
+  try {
+    const stat = fs.lstatSync(dir);
+    return stat.isDirectory() ? { uid: stat.uid, gid: stat.gid, mode: stat.mode & 0o7777 } : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function setOwner(dir, { uid, gid, mode }) {
+  fs.chownSync(dir, uid, gid);
+  fs.chmodSync(dir, mode);
+}
+
 /** Copies the item's entries (or all of it) with owners and modes kept */
 function stageCopy(src, dst, only) {
   fs.mkdirSync(dst, { recursive: true });
@@ -436,6 +458,11 @@ function stageCopy(src, dst, only) {
     { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
   );
   if (r.status !== 0 && r.status !== 1) throw new JobError("copy", `Could not copy ${src}: ${tail(r.stderr)}`);
+  // tar only has the entries: the folders around them were made as root's
+  for (const rel of foldersTo(entries)) {
+    const owner = ownerOf(path.join(src, rel));
+    if (owner && ownerOf(path.join(dst, rel))) setOwner(path.join(dst, rel), owner);
+  }
   return entries.length;
 }
 
@@ -832,6 +859,39 @@ async function opBackup(job) {
 }
 
 /**
+ * The folders a restore goes through stay whose they were. restic gives them
+ * the owner they have in the backup, which is root in backups made before
+ * 10.0.72, and an app that does not run as root can't write there any more:
+ * Teku then waits for its key forever. A folder of root with files of one
+ * other user in it goes to that user.
+ * @returns {function} to call when the files are in place
+ */
+function keepOwners(item) {
+  const made = fs.mkdirSync(item.dst, { recursive: true });
+  const folders = () => {
+    const patterns = foldersTo(item.only || []);
+    return patterns.length ? entriesOf(item.dst, patterns).map(rel => path.join(item.dst, rel)) : [];
+  };
+  const before = new Map(folders().map(dir => [dir, ownerOf(dir)]));
+  return () => {
+    const dirs = folders();
+    for (let dir = item.dst; made && dir.startsWith(made); dir = path.dirname(dir)) dirs.unshift(dir);
+    // The innermost first: its owner decides about the one around it
+    for (const dir of dirs.reverse()) {
+      const now = ownerOf(dir);
+      if (!now) continue;
+      const owner = before.get(dir) || now;
+      if (owner.uid === 0) {
+        const inside = fs.readdirSync(dir).map(name => fs.lstatSync(path.join(dir, name)));
+        const users = [...new Set(inside.map(s => s.uid))];
+        if (users.length === 1 && users[0] !== 0) Object.assign(owner, { uid: inside[0].uid, gid: inside[0].gid });
+      }
+      setOwner(dir, owner);
+    }
+  };
+}
+
+/**
  * Restores one item. What is there now is moved aside (same disk, nothing is
  * copied), so a restore never deletes anything. Only the last copy is kept.
  * When the backup can't be read to the end, everything goes back as it was:
@@ -841,7 +901,7 @@ async function opBackup(job) {
  * @throws with halfRestored: true when the old files could not be put back
  */
 async function restoreItem(item, write) {
-  fs.mkdirSync(item.dst, { recursive: true });
+  const settle = keepOwners(item);
   const move = (from, to) => {
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.renameSync(from, to);
@@ -853,6 +913,7 @@ async function restoreItem(item, write) {
   }
   try {
     await write(item.dst);
+    settle();
   } catch (e) {
     log(`restoring ${item.name} stopped halfway: ${e.message}`);
     let err;
@@ -860,6 +921,7 @@ async function restoreItem(item, write) {
       if (!item.aside) throw Error("nothing was moved aside");
       for (const rel of entriesOf(item.dst, item.only)) fs.rmSync(path.join(item.dst, rel), { recursive: true, force: true });
       for (const rel of before) move(path.join(item.aside, rel), path.join(item.dst, rel));
+      settle();
       err = new JobError(
         "restoreStopped",
         "The restore stopped halfway. Your app is back as it was. Check the backup disk and its cable, or choose an older backup."
@@ -989,4 +1051,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { JobError, expand, entriesOf, pubkeysInText, pubkeysInDir, checkValidatorKeys, restoreItem, globRe, safeRel, writeIndex, readIndex, README };
+module.exports = { JobError, expand, entriesOf, stageCopy, pubkeysInText, pubkeysInDir, checkValidatorKeys, restoreItem, globRe, safeRel, writeIndex, readIndex, README };
