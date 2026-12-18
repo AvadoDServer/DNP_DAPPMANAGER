@@ -26,9 +26,7 @@ async function tick({ now = Date.now(), status = backup.status, start = backup.s
 }
 
 if (process.env.TEST !== "true") {
-  setTimeout(() => {
-    backup.cleanupAfterRestart().catch(e => logs.warn(`backup cleanup: ${e.message}`));
-  }, 5 * 1000);
+  setTimeout(backup.ready, 5 * 1000);
   setTimeout(function loop() {
     tick({ setNote: backup.setWeeklyNote }).catch(e => logs.warn(`weekly backup: ${e.message}`));
     setTimeout(loop, HOUR);

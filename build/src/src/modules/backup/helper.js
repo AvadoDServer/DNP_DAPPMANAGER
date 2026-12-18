@@ -831,6 +831,41 @@ async function opBackup(job) {
   return { packages: results, runId: job.run.id, runs: index.runs.length, ...space(base) };
 }
 
+/**
+ * Restores one item. What is there now is moved aside (same disk, nothing is
+ * copied), so a restore never deletes anything. Only the last copy is kept.
+ * When the backup can't be read to the end, everything goes back as it was:
+ * half of a validator's files must never be used.
+ * @param {{ dst: string, aside?: string, only?: string[] }} item
+ * @param {(dst: string) => Promise} write puts the backup's files in dst
+ * @throws with halfRestored: true when the old files could not be put back
+ */
+async function restoreItem(item, write) {
+  fs.mkdirSync(item.dst, { recursive: true });
+  const move = (from, to) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.renameSync(from, to);
+  };
+  const before = item.aside ? entriesOf(item.dst, item.only) : [];
+  if (item.aside) {
+    fs.rmSync(item.aside, { recursive: true, force: true });
+    for (const rel of before) move(path.join(item.dst, rel), path.join(item.aside, rel));
+  }
+  try {
+    await write(item.dst);
+  } catch (e) {
+    try {
+      if (!item.aside) throw Error("nothing was moved aside");
+      for (const rel of entriesOf(item.dst, item.only)) fs.rmSync(path.join(item.dst, rel), { recursive: true, force: true });
+      for (const rel of before) move(path.join(item.aside, rel), path.join(item.dst, rel));
+    } catch (e2) {
+      log(`could not undo the restore: ${e2.message}`);
+      e.halfRestored = true;
+    }
+    throw e;
+  }
+}
+
 async function opRestore(job) {
   const base = mountTarget(job.target);
   await openRepo(base, job.repo, { create: false });
@@ -868,24 +903,14 @@ async function opRestore(job) {
           res.warnings.push(`${item.name}: not in this backup`);
           continue;
         }
-        fs.mkdirSync(item.dst, { recursive: true });
-        // What is there now is moved aside (same disk, nothing is copied),
-        // so a restore never deletes anything. Only the last copy is kept.
-        if (item.aside) {
-          fs.rmSync(item.aside, { recursive: true, force: true });
-          for (const rel of entriesOf(item.dst, item.only)) {
-            const from = path.join(item.dst, rel);
-            const to = path.join(item.aside, rel);
-            fs.mkdirSync(path.dirname(to), { recursive: true });
-            fs.renameSync(from, to);
-          }
-        }
-        await restic(["restore", `${snap.id}:${itemRoot}`, "--target", item.dst, "--json"], {
-          onJson: j => {
-            if (j.message_type === "status")
-              out({ ev: "progress", name: pkg.name, n, total, percent: j.percent_done, bytes: j.bytes_restored, totalBytes: j.total_bytes });
-          }
-        });
+        await restoreItem(item, dst =>
+          restic(["restore", `${snap.id}:${itemRoot}`, "--target", dst, "--json"], {
+            onJson: j => {
+              if (j.message_type === "status")
+                out({ ev: "progress", name: pkg.name, n, total, percent: j.percent_done, bytes: j.bytes_restored, totalBytes: j.total_bytes });
+            }
+          })
+        );
         res.items.push(item.name);
       }
       if (pkg.items.some(i => i.name === "settings")) {
@@ -900,6 +925,7 @@ async function opRestore(job) {
       res.ok = true;
     } catch (e) {
       res.error = e.message;
+      if (e.halfRestored) res.halfRestored = true;
       res.code = e.code;
       if (["io", "wrongPassphrase"].includes(e.code)) throw Object.assign(e, { partial: results });
     }
@@ -953,4 +979,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { JobError, expand, entriesOf, pubkeysInText, pubkeysInDir, checkValidatorKeys, globRe, safeRel, writeIndex, readIndex, README };
+module.exports = { JobError, expand, entriesOf, pubkeysInText, pubkeysInDir, checkValidatorKeys, restoreItem, globRe, safeRel, writeIndex, readIndex, README };
