@@ -77,6 +77,16 @@ function mockTest() {
         result: expectedResult
       });
     });
+
+    it("does not send why a start failed: the Admin up to 10.0.82 then shows no apps at all", async () => {
+      mockList = [
+        { name: "test.dnp.dappnode.eth", state: "created", startFailed: true },
+        { name: "other.dnp.dappnode.eth", state: "created", startFailed: false }
+      ];
+      const { result } = await listPackages();
+      expect(result.map(p => p.state)).to.deep.equal(["created", "created"]);
+      for (const p of result) expect(p).to.not.have.property("startFailed");
+    });
   });
 }
 

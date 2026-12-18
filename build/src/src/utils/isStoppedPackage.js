@@ -40,7 +40,7 @@ const ACTIVE_STATES = ["running", "restarting"];
  * Core packages are never skipped: the system depends on them.
  *
  * @param {string} name DNP .eth name
- * @param {array} dnpList listPackages / dockerList.listContainers entries,
+ * @param {array} dnpList dockerList.listContainers entries,
  *   with `name`, `packageName` (the container name), `state` (Docker's
  *   container state), `startFailed` (for `created` ones) and `isCore`
  * @returns {bool}
