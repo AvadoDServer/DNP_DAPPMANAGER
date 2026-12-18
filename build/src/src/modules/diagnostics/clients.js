@@ -135,6 +135,8 @@ const num = v => {
 
 // The auto-updater's chain watcher counts a node within 60 blocks as synced
 const MIN_BLOCK_DIFF_SYNC = 60;
+// ... and only with a last block that is recent (watchers/chains/ethereum)
+const MAX_BLOCK_AGE = 3 * 60; // seconds
 
 /**
  * Beacon node API: /eth/v1/node/syncing, /version, /peer_count
@@ -167,13 +169,18 @@ async function probeBeacon(base, timeout) {
 }
 
 /**
- * Execution JSON-RPC: eth_syncing, eth_blockNumber, net_peerCount,
+ * Execution JSON-RPC: eth_syncing, eth_getBlockByNumber, net_peerCount,
  * web3_clientVersion
  */
 async function probeExecution(url, timeout) {
   const [syncing, block, peers, version] = await Promise.all(
-    ["eth_syncing", "eth_blockNumber", "net_peerCount", "web3_clientVersion"].map(m =>
-      http.jsonRpc(url, m, [], timeout).then(
+    [
+      ["eth_syncing", []],
+      ["eth_getBlockByNumber", ["latest", false]],
+      ["net_peerCount", []],
+      ["web3_clientVersion", []]
+    ].map(([method, args]) =>
+      http.jsonRpc(url, method, args, timeout).then(
         result => ({ result }),
         e => ({ error: errorMessage(e) })
       )
@@ -182,7 +189,9 @@ async function probeExecution(url, timeout) {
   const api = { reachable: !syncing.error || !block.error };
   if (typeof version.result === "string") api.version = version.result;
   if (!syncing.error && !block.error) {
-    const current = num(block.result);
+    const { number, timestamp } = block.result || {};
+    const current = num(number);
+    const recent = Date.now() / 1000 - num(timestamp) <= MAX_BLOCK_AGE;
     if (syncing.result && typeof syncing.result === "object") {
       const s = syncing.result;
       const cur = num(s.currentBlock);
@@ -191,10 +200,10 @@ async function probeExecution(url, timeout) {
         currentBlock: cur,
         highestBlock: high,
         startingBlock: num(s.startingBlock),
-        synced: cur !== null && high !== null ? high - cur <= MIN_BLOCK_DIFF_SYNC : false
+        synced: cur !== null && high !== null ? high - cur <= MIN_BLOCK_DIFF_SYNC && recent : false
       };
     } else {
-      api.syncing = { currentBlock: current, highestBlock: current, startingBlock: null, synced: true };
+      api.syncing = { currentBlock: current, highestBlock: recent ? current : null, startingBlock: null, synced: recent };
     }
   }
   if (!peers.error) api.peers = num(peers.result);
