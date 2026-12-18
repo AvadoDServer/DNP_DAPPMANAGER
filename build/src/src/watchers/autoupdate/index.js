@@ -3,6 +3,7 @@
 // const params = require("../../params");
 const calls = require("../../calls");
 const ipfs = require("../../modules/ipfs");
+const dockerList = require("../../modules/dockerList");
 const semver = require('semver');
 const db = require("../../db");
 const logs = require("logs.js")(module);
@@ -26,6 +27,8 @@ const monitorUpdates = async () => {
     // get list of packages
     logs.info(`fetching installed packages`);
     const packageList = await calls.listPackages().then((res) => { return res.result });
+    // What Docker says, for isStoppedPackage: listPackages leaves out `startFailed`
+    const containers = await dockerList.listContainers();
 
     // compile request to get package updates from the store
     const i = {
@@ -56,7 +59,7 @@ const monitorUpdates = async () => {
                     // logs.info(`latestVersion of ${installedPackage.name} is ${JSON.stringify(latestVersion, null, 2)}`);
                     if (latestVersion && semver.gt(latestVersion.manifest.version, installedPackage.version)) {
                         // The update would start it again: it waits until the user starts it or updates it from the Admin
-                        if (isStoppedPackage(installedPackage.name, packageList)) {
+                        if (isStoppedPackage(installedPackage.name, containers)) {
                             logs.info(`package ${installedPackage.name} has an update from ${installedPackage.version} -> ${latestVersion.manifest.version} but is stopped (state=${installedPackage.state}); not updating it automatically until it is started, it can be updated from the Admin`);
                             return null;
                         }

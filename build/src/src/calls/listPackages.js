@@ -123,6 +123,10 @@ const listPackages = async () => {
         } catch (e) {
             logs.warn(`Error appending ${(dnp || {}).name} autoupdate: ${e.message}`);
         }
+        // For our own checks only (utils/isStoppedPackage). The Admin up to
+        // 10.0.82 refuses the whole list, and shows no apps, for one field it
+        // does not know.
+        delete dnp.startFailed;
         return dnp;
     }));
 

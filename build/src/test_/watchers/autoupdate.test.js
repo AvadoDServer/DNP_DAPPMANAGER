@@ -9,7 +9,7 @@ describe("Watcher: autoupdate", () => {
   const storeHash = "QmStoreHash";
   const newHash = "/ipfs/QmNewVersion";
 
-  let installed = []; // what listPackages returns
+  let installed = []; // what Docker has
   let store = { packages: [] }; // the store the watcher fetches from IPFS
   const logged = [];
   const loggedErrors = [];
@@ -17,7 +17,14 @@ describe("Watcher: autoupdate", () => {
   const installPackage = sinon.stub();
   const calls = {
     "@noCallThru": true,
-    listPackages: async () => ({ result: installed }),
+    // As the real one: without `startFailed`, which is not for the Admin
+    listPackages: async () => ({
+      result: installed.map(dnp => {
+        const sent = { ...dnp };
+        delete sent.startFailed;
+        return sent;
+      })
+    }),
     installPackage
   };
   const ipfs = {
@@ -26,6 +33,10 @@ describe("Watcher: autoupdate", () => {
       if (hash !== storeHash) throw Error(`Unknown hash ${hash}`);
       return JSON.stringify(store);
     }
+  };
+  const dockerList = {
+    "@noCallThru": true,
+    listContainers: async () => installed
   };
   // No autoupdate key stored: autoupdate is on
   const db = { "@noCallThru": true, get: async () => undefined };
@@ -57,6 +68,7 @@ describe("Watcher: autoupdate", () => {
     monitorUpdates = proxyquire("watchers/autoupdate", {
       "../../calls": calls,
       "../../modules/ipfs": ipfs,
+      "../../modules/dockerList": dockerList,
       "../../db": db,
       jayson,
       "logs.js": logs
