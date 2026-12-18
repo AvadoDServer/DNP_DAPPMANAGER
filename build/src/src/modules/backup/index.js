@@ -63,6 +63,8 @@ const MESSAGES = {
   nothing: "There is nothing to back up: no app with data is installed.",
   confirmValidators:
     "Confirm that the old AVADO is switched off, or that these validator keys are removed from it, before you restore them.",
+  restoreCut:
+    "Your AVADO restarted during the restore, so it was not finished. Apps with validator keys stay stopped: do not start them, and ask AVADO support for help.",
   notInstalled: name => `Install ${name} first, then restore its backup.`
 };
 
@@ -292,6 +294,13 @@ async function resume(name) {
   setState({ paused: [...paused] });
 }
 
+/**
+ * The clean-up runs once, and before the first job: later it would remove the
+ * helper of a job that has just started.
+ */
+let cleanup = null;
+const ready = () => (cleanup = cleanup || cleanupAfterRestart().catch(e => logs.warn(`backup cleanup: ${e.message}`)));
+
 /** After a restart of the DAPPMANAGER: unpause what a backup paused */
 async function cleanupAfterRestart() {
   const st = getState();
@@ -309,6 +318,8 @@ async function cleanupAfterRestart() {
     await shell(`docker rm -f ${n}`).catch(() => {});
   await shell(`docker volume rm ${runner.STAGE_VOLUME}`).catch(() => {});
   if (st.running) setState({ running: null });
+  if (st.running && st.running.kind === "restore")
+    setState({ lastRestore: { at: st.running.at, ok: false, error: MESSAGES.restoreCut } });
 }
 
 /* ------------------------------ mounts ------------------------------ */
@@ -363,6 +374,7 @@ async function listTargets() {
  * existing one is found now, not at the first weekly run.
  */
 async function setup({ target, passphrase, weekly }) {
+  await ready();
   if (job && !job.done) throw plain("busy", MESSAGES.busy);
   const problem = passphraseProblem(passphrase);
   if (problem) throw plain("badPassphrase", problem);
@@ -424,6 +436,7 @@ async function setOptions({ weekly, apps }) {
  * @param {string} [o.reason] "now" | "weekly"
  */
 async function startBackup({ reason = "now" } = {}) {
+  await ready();
   if (job && !job.done) throw plain("busy", MESSAGES.busy);
   const settings = getSettings();
   const secret = getSecret();
@@ -528,6 +541,7 @@ async function startBackup({ reason = "now" } = {}) {
  * No passphrase needed; nothing is opened.
  */
 async function find({ target }) {
+  await ready();
   if (job && !job.done) throw plain("busy", MESSAGES.busy);
   const settings = getSettings();
   const t = target && target.type ? target : settings.target;
@@ -565,6 +579,7 @@ async function find({ target }) {
  *   is off or its keys are removed (needed when validator keys are restored)
  */
 async function startRestore({ target, repo, run, passphrase, apps: wanted, confirmValidators }) {
+  await ready();
   if (job && !job.done) throw plain("busy", MESSAGES.busy);
   if (typeof passphrase !== "string" || !passphrase) throw plain("badPassphrase", MESSAGES.noPassphrase);
   if (!/^[a-z0-9-]{4,64}$/.test(repo || "") || !/^[0-9t]{8,20}$/.test(run || "")) throw plain("badRequest", "Choose a backup.");
@@ -632,17 +647,10 @@ async function startRestore({ target, repo, run, passphrase, apps: wanted, confi
   emit();
 
   const stopped = [];
+  let copying = false;
   const work = (async () => {
-    // Stop every running app first (validators before anything is copied).
-    // An app the owner had stopped is left stopped, now and afterwards.
-    for (const p of packages) {
-      if (!p.wasRunning) continue;
-      const dcPath = getPath.dockerComposeSmart(p.name, params);
-      job.current = p.name;
-      emit();
-      await docker.compose.stop(dcPath, { timeout: 180 });
-      stopped.push(p);
-    }
+    await stopForRestore(packages, stopped);
+    copying = true;
     const envs = {};
     const result = await runner.runHelper(
       {
@@ -692,12 +700,7 @@ async function startRestore({ target, repo, run, passphrase, apps: wanted, confi
       logs.info(`restore of ${run}: ${result.packages.filter(p => p.ok).length} of ${result.packages.length} apps restored`);
     })
     .catch(async e => {
-      // Nothing was restored: start what this restore stopped (not
-      // validators, so a half-restored one never signs)
-      for (const p of stopped) {
-        if (p.items.some(i => i.validator)) continue;
-        await docker.compose.start(getPath.dockerComposeSmart(p.name, params)).catch(() => {});
-      }
+      await startAfterFailedRestore(stopped, copying);
       setState({ lastRestore: { at: new Date().toISOString(), run, repo, ok: false, error: e.message }, running: null });
       Object.assign(job, { done: true, ok: false, step: "done", error: e.message });
       logs.error(`restore of ${run} failed: ${e.message}`);
@@ -707,6 +710,41 @@ async function startRestore({ target, repo, run, passphrase, apps: wanted, confi
       emit();
     });
   return { started: true, validators: validatorApps.map(a => a.name) };
+}
+
+const hasValidator = p => p.items.some(i => i.validator);
+
+/**
+ * Stops every running app before anything is copied. An app the owner had
+ * stopped is left stopped, now and afterwards.
+ * Apps with validator keys also get a new container that was never started:
+ * Docker starts a stopped one again when the box reboots, and the owner must
+ * be the one who starts restored (or, after a power cut, half-restored) keys.
+ * @param {object[]} packages
+ * @param {object[]} stopped gets the apps that were running
+ */
+async function stopForRestore(packages, stopped) {
+  for (const p of packages) {
+    const dcPath = getPath.dockerComposeSmart(p.name, params);
+    if (p.wasRunning) {
+      if (job) job.current = p.name;
+      emit();
+      await docker.compose.stop(dcPath, { timeout: 180 });
+      stopped.push(p);
+    }
+    if (hasValidator(p)) await docker.compose.create(dcPath, { forceRecreate: true });
+  }
+}
+
+/**
+ * The whole restore failed: starts what it stopped. Not validators once
+ * files were being copied, so a half-restored one never signs.
+ */
+async function startAfterFailedRestore(stopped, copying) {
+  for (const p of stopped) {
+    if (copying && hasValidator(p)) continue;
+    await docker.compose.start(getPath.dockerComposeSmart(p.name, params)).catch(() => {});
+  }
 }
 
 /**
@@ -719,11 +757,12 @@ async function restartAfterRestore(packages, result) {
   for (const p of packages) {
     const dcPath = getPath.dockerComposeSmart(p.name, params);
     const r = result.packages.find(x => x.name === p.name) || {};
-    const validator = p.items.some(i => i.validator);
+    const validator = hasValidator(p);
     try {
-      // Validator keys that were put back stay stopped. When nothing of the
-      // app was restored (it was refused), it goes back to how it was.
-      const restored = r.ok || (r.items || []).length > 0;
+      // Validator keys that were put back stay stopped, half-restored ones too.
+      // When nothing of the app was restored (it was refused), it goes back to
+      // how it was.
+      const restored = r.ok || r.halfRestored || (r.items || []).length > 0;
       if ((validator && restored) || !p.wasRunning) {
         // Recreated with the restored settings, but not started
         await docker.compose.create(dcPath);
@@ -751,12 +790,15 @@ module.exports = {
   startBackup,
   find,
   startRestore,
-  cleanupAfterRestart,
+  ready,
   passphraseProblem,
   locate,
   listApps,
   MESSAGES,
   // tests
+  stopForRestore,
+  startAfterFailedRestore,
+  restartAfterRestore,
   _job: () => job,
   _reset: () => {
     job = null;

@@ -58,9 +58,14 @@ const docker = {
     down: (dcPath, options) =>
       withOptions(`${compose(dcPath)} down`, withStopTimeout(dcPath, options)),
 
-    // Creates (or recreates with new settings) without starting
-    create: (dcPath, options) =>
-      withOptions(`${compose(dcPath)} up --no-start`, options),
+    // Creates (or recreates with new settings) without starting.
+    // forceRecreate: also when nothing changed, so the container was never
+    // started and Docker leaves it stopped after a reboot
+    create: (dcPath, { forceRecreate, ...options } = {}) =>
+      withOptions(
+        `${compose(dcPath)} up --no-start${forceRecreate ? " --force-recreate" : ""}`,
+        options
+      ),
 
     // Usage: start [SERVICE...]
     start: (dcPath, options) =>
