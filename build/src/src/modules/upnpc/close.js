@@ -19,7 +19,7 @@ async function close({ number, type }) {
     const res = await upnpcCommand(`-e DAppNode -d ${number} ${type}`);
     return parseCloseOutput(res);
   } catch (e) {
-    parseCloseOutput(e.message);
+    parseCloseOutput(e.stdout || e.message);
     throw e;
   }
 }

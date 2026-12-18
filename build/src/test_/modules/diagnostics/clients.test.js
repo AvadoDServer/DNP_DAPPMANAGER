@@ -6,6 +6,7 @@ describe("Module: diagnostics/clients", () => {
     const c = {};
     Object.defineProperty(c, "ip", { value: o.ip === undefined ? "172.33.0.20" : o.ip });
     Object.defineProperty(c, "running", { value: o.running === undefined ? true : o.running });
+    if (o.startedAt) c.startedAt = o.startedAt;
     return c;
   };
 
@@ -16,6 +17,7 @@ describe("Module: diagnostics/clients", () => {
       const r = routes[key];
       if (r === undefined) return Promise.reject(Error(`fetch failed: ECONNREFUSED`));
       if (r instanceof Error) return Promise.reject(r);
+      if (typeof r === "function") return r();
       return Promise.resolve(r);
     };
     const http = {
@@ -62,7 +64,8 @@ describe("Module: diagnostics/clients", () => {
         syncing: { isSyncing: true, headSlot: 12000000, syncDistance: 250, isOptimistic: false, elOffline: true },
         peers: 7
       },
-      validators: { count: 2 }
+      validators: { count: 2 },
+      forks: null
     });
     expect(calls.every(c => c.timeout === 4000)).to.equal(true);
   });
@@ -116,6 +119,134 @@ describe("Module: diagnostics/clients", () => {
     expect(r).to.include({ role: "validator", client: "prysm" });
     expect(r.api).to.deep.equal({ reachable: true });
     expect(r.validators).to.deep.equal({ count: 0 });
+  });
+
+  // What a client knows about the next network upgrade (Glamsterdam: "Gloas"
+  // in the consensus clients, "Amsterdam" in the execution clients). The
+  // answers are the ones of Teku 26.11.1, Nimbus v26.12.0, Prysm v7.4.0,
+  // Geth v1.17.11 and Nethermind 2.3.0, recorded on 2026-12-18.
+  describe("the forks a client knows", () => {
+    const NOT_SCHEDULED = "18446744073709551615";
+    const teku = "teku.avado.dnp.dappnode.eth";
+    const geth = "ethchain-geth.public.dappnode.eth";
+    const beacon = "http://172.33.0.20:5051";
+    const rpc = "http://172.33.0.20:8545";
+    const spec = (o = {}) => ({
+      data: { CONFIG_NAME: "mainnet", DEPOSIT_CHAIN_ID: "1", FULU_FORK_EPOCH: "411392", GLOAS_FORK_EPOCH: NOT_SCHEDULED, ...o }
+    });
+    const entry = (activationTime, chainId = "0x1") => ({ activationTime, chainId, forkId: "0xc9a5f0de" });
+    const beaconRoutes = answer => ({
+      [`GET ${beacon}/eth/v1/node/version`]: { data: { version: "teku/v26.11.1" } },
+      [`GET ${beacon}/eth/v1/config/spec`]: answer
+    });
+    const rpcRoutes = answer => ({ [`RPC ${rpc} eth_syncing`]: false, [`RPC ${rpc} eth_config`]: answer });
+    const ask = async (name, routes, c = container()) => {
+      const { clients, calls } = load(routes);
+      const r = await clients.probeClient(clients.getClient(name), c);
+      return { forks: r.forks, r, calls, clients };
+    };
+    const questions = calls => calls.filter(c => /config\/spec|eth_config/.test(c.key)).length;
+
+    it("a consensus client without the fork's date, with it, and one that never heard of the fork", async () => {
+      expect((await ask(teku, beaconRoutes(spec()))).forks).to.deep.equal({ chainId: 1, gloasEpoch: null });
+      expect((await ask(teku, beaconRoutes(spec({ GLOAS_FORK_EPOCH: "505600" })))).forks).to.deep.equal({ chainId: 1, gloasEpoch: 505600 });
+      expect((await ask(teku, beaconRoutes(spec({ GLOAS_FORK_EPOCH: undefined })))).forks).to.deep.equal({ chainId: 1, gloasEpoch: null });
+    });
+
+    it("an execution client: the newest fork it knows, wherever its chain is", async () => {
+      const newest = async answer => (await ask(geth, rpcRoutes(answer))).forks;
+      // Geth v1.17.11 in sync: nothing is planned, only the current fork is there
+      expect(await newest({ current: entry(1767747671), next: null, last: null })).to.deep.equal({ chainId: 1, lastForkTime: 1767747671 });
+      // ... and at the start of its sync
+      expect(await newest({ current: { ...entry(null), chainId: null }, next: entry(1681338455), last: entry(1767747671) })).to.deep.equal({
+        chainId: 1,
+        lastForkTime: 1767747671
+      });
+      // Nethermind 2.3.0 at the start of its sync
+      expect(await newest({ current: entry(0), next: entry(null), last: entry(1767747671) })).to.deep.equal({ chainId: 1, lastForkTime: 1767747671 });
+      // With the fork: before it, and after it
+      expect(await newest({ current: entry(1767747671), next: entry(1800974423), last: entry(1800974423) })).to.deep.equal({
+        chainId: 1,
+        lastForkTime: 1800974423
+      });
+      expect(await newest({ current: entry(1800974423), next: null, last: null })).to.deep.equal({ chainId: 1, lastForkTime: 1800974423 });
+      // Nethermind's source has "no date yet" as the largest number there is
+      const noDate = JSON.parse("18446744073709551614");
+      expect(await newest({ current: entry(1767747671), next: entry(noDate), last: entry(noDate) })).to.deep.equal({
+        chainId: 1,
+        lastForkTime: 1767747671
+      });
+    });
+
+    it("no answer, or one that makes no sense, is null and leaves the rest as it is", async () => {
+      for (const answer of [undefined, Error("HTTP 404"), null, {}, { data: {} }, { data: "spec" }, spec({ DEPOSIT_CHAIN_ID: undefined })]) {
+        const { forks, r } = await ask(teku, beaconRoutes(answer));
+        expect(forks).to.equal(null);
+        expect(r.api).to.include({ reachable: true, version: "teku/v26.11.1" });
+        expect(r.api.error).to.not.match(/404/);
+      }
+      for (const answer of [undefined, Error("the method eth_config does not exist/is not available"), null, {}, "0x1", { current: null }, { current: entry(null) }]) {
+        expect((await ask(geth, rpcRoutes(answer))).forks).to.equal(null);
+      }
+    });
+
+    it("is asked once per start of the container", async () => {
+      const routes = beaconRoutes(spec());
+      const { clients, calls } = load(routes);
+      const probe = startedAt => clients.probeClient(clients.getClient(teku), container({ startedAt }));
+      await probe("2026-12-18T10:00:00Z");
+      const again = await probe("2026-12-18T10:00:00Z");
+      expect(again.forks).to.deep.equal({ chainId: 1, gloasEpoch: null });
+      expect(questions(calls)).to.equal(1);
+      // Its update starts a new container
+      routes[`GET ${beacon}/eth/v1/config/spec`] = spec({ GLOAS_FORK_EPOCH: "505600" });
+      expect((await probe("2026-12-18T11:00:00Z")).forks).to.deep.equal({ chainId: 1, gloasEpoch: 505600 });
+      expect(questions(calls)).to.equal(2);
+    });
+
+    it("no answer is asked again the next time", async () => {
+      const routes = beaconRoutes(Error("HTTP 503"));
+      const { clients } = load(routes);
+      const probe = () => clients.probeClient(clients.getClient(teku), container({ startedAt: "2026-12-18T10:00:00Z" }));
+      expect((await probe()).forks).to.equal(null);
+      routes[`GET ${beacon}/eth/v1/config/spec`] = spec();
+      expect((await probe()).forks).to.deep.equal({ chainId: 1, gloasEpoch: null });
+    });
+
+    it("a client that can't be reached any more says nothing, an answer of before included", async () => {
+      const routes = beaconRoutes(spec());
+      const { clients } = load(routes);
+      const probe = () => clients.probeClient(clients.getClient(teku), container({ startedAt: "2026-12-18T10:00:00Z" }));
+      await probe();
+      delete routes[`GET ${beacon}/eth/v1/node/version`];
+      const r = await probe();
+      expect(r.api.reachable).to.equal(false);
+      expect(r.forks).to.equal(null);
+    });
+
+    it("a slow answer does not hold up the rest, and counts the next time", async () => {
+      let answer;
+      const routes = beaconRoutes(() => new Promise(resolve => (answer = resolve)));
+      const { clients, calls } = load(routes);
+      const probe = () => clients.probeClient(clients.getClient(teku), container({ startedAt: "2026-12-18T10:00:00Z" }));
+      const t0 = Date.now();
+      const r = await probe();
+      expect(Date.now() - t0).to.be.below(1500);
+      expect(r.api).to.include({ reachable: true, version: "teku/v26.11.1" });
+      expect(r.forks).to.equal(null);
+      answer(spec());
+      await new Promise(resolve => setTimeout(resolve, 5));
+      expect((await probe()).forks).to.deep.equal({ chainId: 1, gloasEpoch: null });
+      expect(questions(calls)).to.equal(1);
+    });
+
+    it("a stopped client and Prysm's validator app are not asked", async () => {
+      const stopped = await ask(geth, rpcRoutes({ current: entry(1767747671) }), container({ running: false }));
+      expect(stopped.forks).to.equal(null);
+      const validator = await ask("eth2validator.avado.dnp.dappnode.eth", {});
+      expect(validator.forks).to.equal(null);
+      expect(questions(stopped.calls) + questions(validator.calls)).to.equal(0);
+    });
   });
 
   it("a stopped container is not probed", async () => {

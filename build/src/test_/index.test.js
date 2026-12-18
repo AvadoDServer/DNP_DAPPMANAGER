@@ -187,6 +187,25 @@ describe("index: the WAMP session", () => {
     expect(errors()).to.have.length(2);
   });
 
+  // An install asks for its ports this way and does not wait for them
+  it("a port that can't be opened is logged once and leaves no rejected promise behind", async () => {
+    connect();
+    const rejected = [];
+    const onRejected = e => rejected.push(e);
+    process.on("unhandledRejection", onRejected);
+    const noRouter = async () => {
+      throw Error("NOUPNP: No UPnP device available");
+    };
+    calls.managePorts.callsFake(proxyquire("../src/calls/managePorts", { "modules/upnpc": { open: noRouter, close: noRouter } }));
+    const kwargs = { action: "open", ports: [{ number: 30303, type: "TCP" }, { number: 30303, type: "UDP" }] };
+    eventBus.emit(eventBusTag.call, { callId: "managePorts", kwargs });
+    await tick();
+    process.removeListener("unhandledRejection", onRejected);
+    expect(rejected).to.deep.equal([]);
+    expect(errors()).to.have.length(1);
+    expect(errors()[0]).to.include("Could not open ports 30303 TCP, 30303 UDP");
+  });
+
   // The ADMIN tries again after 1.5 s, 2.3 s, 3.4 s... When it is back first,
   // its question for the list of apps fails, and an open page shows no apps
   it("tries again quickly and never gives up", () => {

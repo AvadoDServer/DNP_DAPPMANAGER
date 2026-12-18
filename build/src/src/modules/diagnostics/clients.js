@@ -1,5 +1,5 @@
 const http = require("./http");
-const { errorMessage } = require("./timeout");
+const { withTimeout, errorMessage } = require("./timeout");
 
 /**
  * AVADO client packages: which role they play, the port their API listens on
@@ -212,6 +212,56 @@ async function probeExecution(url, timeout) {
   return api;
 }
 
+/**
+ * The next network upgrade, from the client's own configuration: the epoch it
+ * has for Gloas, null when its release does not know the date (it then says
+ * 18446744073709551615 or leaves the setting out)
+ */
+async function readBeaconForks(base, timeout) {
+  const { data: spec } = (await http.getJson(`${base}/eth/v1/config/spec`, timeout)) || {};
+  const chainId = num((spec || {}).DEPOSIT_CHAIN_ID);
+  if (!chainId) throw Error("unexpected config/spec answer");
+  const epoch = num(spec.GLOAS_FORK_EPOCH);
+  return { chainId, gloasEpoch: Number.isSafeInteger(epoch) ? epoch : null };
+}
+
+/**
+ * The same for an execution client (EIP-7910 eth_config): the time of the
+ * newest fork it knows, past or planned. `current` depends on how far the
+ * chain is, and `next` and `last` are null once the newest fork is active, so
+ * only the latest of the three is the same before, during and after a sync.
+ * A fork without a date can be there with a number no date can have.
+ */
+async function readExecutionForks(url, timeout) {
+  const { current, next, last } = (await http.jsonRpc(url, "eth_config", [], timeout)) || {};
+  const forks = [current, next, last].filter(Boolean);
+  const times = forks.map(f => num(f.activationTime)).filter(Number.isSafeInteger);
+  const chainId = forks.map(f => num(f.chainId)).find(Boolean);
+  if (!times.length || !chainId) throw Error("unexpected eth_config answer");
+  return { chainId, lastForkTime: Math.max(...times) };
+}
+
+// The forks come with the client's release: one answer per start of its
+// container is enough. Client -> { startedAt, forks }
+const knownForks = new Map();
+// How long the forks may hold up a probe that has everything else. An answer
+// that comes later is there for the next one.
+const FORKS_WAIT = 500;
+
+/** Never rejects: null when the client did not say */
+async function readForks(client, container, timeout) {
+  const known = knownForks.get(client.name);
+  if (known && container.startedAt && known.startedAt === container.startedAt) return known.forks;
+  const read = client.role === "execution" ? readExecutionForks : readBeaconForks;
+  try {
+    const forks = await read(`http://${container.ip}:${client.port}`, timeout);
+    knownForks.set(client.name, { startedAt: container.startedAt, forks });
+    return forks;
+  } catch (e) {
+    return null;
+  }
+}
+
 /** Validator keys through the monitor's keymanager proxy */
 async function countValidators(ip, timeout) {
   const res = await http.getJson(`http://${ip}:${MONITOR_PORT}/keymanager/eth/v1/keystores`, timeout);
@@ -224,6 +274,10 @@ async function countValidators(ip, timeout) {
  * @param {object} client a CLIENTS entry
  * @param {object} container from containers.formatContainer (with .ip, .running)
  * @param {function} onError (message)
+ * @returns {Promise<object>} { id, role, client, network, api, validators,
+ *   forks }; forks is null when the client did not say, otherwise its chain
+ *   and the forks it knows: { chainId, gloasEpoch } from a beacon node,
+ *   { chainId, lastForkTime } from an execution client
  */
 async function probeClient(client, container, { timeout = 4000, onError = () => {} } = {}) {
   const out = {
@@ -232,7 +286,8 @@ async function probeClient(client, container, { timeout = 4000, onError = () => 
     client: client.client,
     network: client.network,
     api: { reachable: false },
-    validators: null
+    validators: null,
+    forks: null
   };
   if (!container.running) {
     out.api.error = "the container is not running";
@@ -242,6 +297,7 @@ async function probeClient(client, container, { timeout = 4000, onError = () => 
     out.api.error = "the container has no address on the AVADO network";
     return out;
   }
+  const forks = client.port ? readForks(client, container, timeout) : null;
   const [api, validators] = await Promise.all([
     client.port
       ? client.role === "execution"
@@ -258,6 +314,7 @@ async function probeClient(client, container, { timeout = 4000, onError = () => 
   if (api) out.api = api;
   else out.api = validators ? { reachable: true } : { reachable: false, error: "the keymanager does not answer" };
   out.validators = validators;
+  if (forks && out.api.reachable) out.forks = await withTimeout(forks, FORKS_WAIT).catch(() => null);
   return out;
 }
 

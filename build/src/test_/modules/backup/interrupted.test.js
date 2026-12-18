@@ -214,4 +214,113 @@ describe("Backup: interrupted jobs", () => {
       expect(error.message).to.match(/stopped halfway.*Do not start this app/);
     });
   });
+
+  // Teku runs as its own user (1000). With /data/data-mainnet belonging to root
+  // it can't write its key next to the validator folder, and never starts.
+  describe("whose folder it is", () => {
+    const ROOT = "0:0";
+    const TEKU = "1000:1000";
+    let root, item, owners, helper;
+    beforeEach(() => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-"));
+      item = { name: "validator", dst: path.join(root, "_data"), aside: path.join(root, "aside"), only: ["settings.json", "data-*/validator"] };
+      // Tests don't run as root: the owners are kept here, new files are root's
+      owners = {};
+      helper = proxyquire("modules/backup/helper", {
+        fs: {
+          chownSync: (p, uid, gid) => (owners[p] = `${uid}:${gid}`),
+          lstatSync: p => {
+            const stat = fs.lstatSync(p);
+            [stat.uid, stat.gid] = (owners[p] || ROOT).split(":").map(Number);
+            return stat;
+          }
+        }
+      });
+    });
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const folder = (rel, owner, mode = 0o755, base = item.dst) => {
+      const p = path.join(base, rel);
+      fs.mkdirSync(p, { recursive: true });
+      fs.chmodSync(p, mode);
+      owners[p] = owner;
+    };
+    const owner = (rel, base = item.dst) => owners[path.join(base, rel)] || ROOT;
+    const mode = (rel, base = item.dst) => (fs.statSync(path.join(base, rel)).mode & 0o777).toString(8);
+    // restic gives every folder in the backup the owner it has there
+    const restic = parent => async dst => {
+      folder("data-mainnet", parent, 0o755, dst);
+      folder("data-mainnet/validator", TEKU, 0o700, dst);
+    };
+
+    it("a backup keeps the owner and the mode of the folders around the files", () => {
+      const src = path.join(root, "src");
+      const dst = path.join(root, "stage");
+      folder("data-mainnet/validator", TEKU, 0o700, src);
+      folder("data-mainnet", TEKU, 0o750, src);
+      fs.writeFileSync(path.join(src, "data-mainnet/validator/key"), "key");
+      fs.writeFileSync(path.join(src, "settings.json"), "{}");
+      expect(helper.stageCopy(src, dst, item.only)).to.equal(2);
+      expect(fs.readFileSync(path.join(dst, "data-mainnet/validator/key"), "utf8")).to.equal("key");
+      expect(owner("data-mainnet", dst)).to.equal(TEKU);
+      expect(mode("data-mainnet", dst)).to.equal("750");
+    });
+
+    it("a new app: an older backup's root folder goes to the app", async () => {
+      folder(".", "1000:0");
+      await helper.restoreItem(item, restic(ROOT));
+      expect(owner("data-mainnet")).to.equal(TEKU);
+      expect(owner(".")).to.equal("1000:0");
+    });
+
+    it("an app with data: its folder stays as it was", async () => {
+      folder("data-mainnet/beacon", "1000:50");
+      folder("data-mainnet", "1000:50", 0o770);
+      await helper.restoreItem(item, restic(ROOT));
+      expect(owner("data-mainnet")).to.equal("1000:50");
+      expect(mode("data-mainnet")).to.equal("770");
+    });
+
+    it("also when the disk fails halfway", async () => {
+      folder("data-mainnet/validator", TEKU);
+      folder("data-mainnet", TEKU, 0o770);
+      const error = await helper
+        .restoreItem(item, async dst => {
+          await restic(ROOT)(dst);
+          throw Error("input/output error");
+        })
+        .catch(e => e);
+      expect(error.message).to.match(/Your app is back as it was/);
+      expect(owner("data-mainnet")).to.equal(TEKU);
+      expect(mode("data-mainnet")).to.equal("770");
+    });
+
+    it("a folder that did not exist at all goes to the owner of what is in it", async () => {
+      item.dst = path.join(root, "_data/app/keys");
+      item.only = undefined;
+      folder("_data", TEKU, 0o755, root);
+      await helper.restoreItem(item, async dst => folder("key", TEKU, 0o700, dst));
+      expect(owner("_data/app", root)).to.equal(TEKU);
+      expect(owner("_data/app/keys", root)).to.equal(TEKU);
+    });
+
+    it("an app that runs as root: everything stays root's", async () => {
+      folder(".", ROOT);
+      await helper.restoreItem(item, async dst => {
+        folder("data-mainnet", ROOT, 0o755, dst);
+        folder("data-mainnet/validator", ROOT, 0o700, dst);
+      });
+      expect(owner("data-mainnet")).to.equal(ROOT);
+    });
+
+    it("never follows a link out of the app's folder", async () => {
+      const outside = path.join(root, "outside");
+      folder("validator", TEKU, 0o700, outside);
+      folder(".", TEKU);
+      fs.symlinkSync(outside, path.join(item.dst, "data-link"));
+      await helper.restoreItem({ ...item, aside: undefined }, async () => {});
+      expect(owners[outside]).to.equal(undefined);
+      expect(owners[path.join(item.dst, "data-link")]).to.equal(undefined);
+    });
+  });
 });
