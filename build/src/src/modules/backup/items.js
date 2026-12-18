@@ -80,7 +80,7 @@ const DEFAULTS = [
         only: ["settings.json", ".eth2validators", ".eth2"],
         label: "Validator wallet, slashing protection and settings",
         validator: true,
-        // Prysm's wallet is encrypted: its public keys can't be read from it
+        // one encrypted file: helper.js opens it with the wallet password next to it
         keys: [".eth2validators/direct/accounts/all-accounts.keystore.json"]
       }
     ]

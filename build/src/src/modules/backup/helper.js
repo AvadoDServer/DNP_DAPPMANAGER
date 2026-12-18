@@ -22,6 +22,7 @@
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
+const crypto = require("crypto");
 const { spawn, spawnSync } = require("child_process");
 
 const MNT = "/mnt/target";
@@ -471,13 +472,74 @@ function pubkeysInText(text) {
   return keys;
 }
 
+/**
+ * Prysm keeps all its keys in one encrypted file, without the public keys next
+ * to it. The wallet password is in the same data, so the file can be opened.
+ */
+const PRYSM_WALLET = /(^|\/)direct\/accounts\/all-accounts\.keystore\.json$/;
+const prysmPasswordPath = p => path.posix.join(p.replace(PRYSM_WALLET, "$1"), "walletpassword.txt");
+
+const unreadable = () => new JobError("keysUnreadable", "The validator keys in Prysm's wallet could not be read.");
+
+/**
+ * Public keys in Prysm's all-accounts.keystore.json (an EIP-2335 keystore with
+ * { private_keys, public_keys } inside). The private keys are wiped again.
+ * @throws keysUnreadable: "no keys" must only ever mean no keys
+ */
+function prysmPubkeys(keystore, password) {
+  let plain;
+  try {
+    const { kdf, checksum, cipher } = JSON.parse(keystore).crypto;
+    const hex = h => Buffer.from(h, "hex");
+    // Prysm strips line ends from the password file; EIP-2335 strips control codes
+    const pw = Buffer.from(
+      String(password)
+        .replace(/[\r\n]+$/, "")
+        .normalize("NFKD")
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\u0000-\u001f\u007f-\u009f]/g, ""),
+      "utf8"
+    );
+    const k = kdf.params;
+    let dk;
+    if (kdf.function === "pbkdf2" && k.prf === "hmac-sha256") dk = crypto.pbkdf2Sync(pw, hex(k.salt), k.c, k.dklen, "sha256");
+    else if (kdf.function === "scrypt")
+      dk = crypto.scryptSync(pw, hex(k.salt), k.dklen, { N: k.n, r: k.r, p: k.p, maxmem: 256 * k.n * k.r });
+    else throw unreadable();
+    const message = hex(cipher.message);
+    const sum = crypto
+      .createHash("sha256")
+      .update(Buffer.concat([dk.slice(16, 32), message]))
+      .digest("hex");
+    if (checksum.function !== "sha256" || sum !== checksum.message || cipher.function !== "aes-128-ctr") throw unreadable();
+    const d = crypto.createDecipheriv("aes-128-ctr", dk.slice(0, 16), hex(cipher.params.iv));
+    plain = Buffer.concat([d.update(message), d.final()]);
+    const store = JSON.parse(plain.toString("utf8"));
+    const pub = (store.public_keys || []).map(b => Buffer.from(b, "base64"));
+    if (pub.length !== (store.private_keys || []).length || pub.some(b => b.length !== 48)) throw unreadable();
+    return pub.map(b => "0x" + b.toString("hex"));
+  } catch (e) {
+    throw unreadable(); // e.message can quote the file
+  } finally {
+    if (plain) plain.fill(0);
+  }
+}
+
 /** Validator public keys in a live directory, from names and keystore files */
 function pubkeysInDir(root, keyGlobs) {
   const keys = new Set();
   for (const rel of (keyGlobs || []).flatMap(g => expand(root, g))) {
     for (const k of pubkeysInText(rel)) keys.add(k);
     const p = path.join(root, rel);
-    if (/\.json$/i.test(rel) && !isDir(p)) {
+    if (PRYSM_WALLET.test(rel)) {
+      let files;
+      try {
+        files = [p, prysmPasswordPath(p)].map(f => fs.readFileSync(f, "utf8"));
+      } catch (e) {
+        throw unreadable();
+      }
+      for (const k of prysmPubkeys(...files)) keys.add(k);
+    } else if (/\.json$/i.test(rel) && !isDir(p)) {
       try {
         if (fs.statSync(p).size < 1024 * 1024) for (const k of pubkeysInText(fs.readFileSync(p, "utf8"))) keys.add(k);
       } catch (e) {
@@ -486,6 +548,46 @@ function pubkeysInDir(root, keyGlobs) {
     }
   }
   return keys;
+}
+
+/**
+ * Validator keys are never restored onto an app that already has keys, and
+ * never when another app on this AVADO has the same key. When the keys of one
+ * of them can't be read, that can't be known, so it is refused too.
+ * @param {{ pkg: object, installed: Function, backup: Function, others: object[] }} o
+ *   installed, backup and others[].read return the public keys they find
+ * @returns {Promise<number>} how many keys the backup has
+ */
+async function checkValidatorKeys({ pkg, installed, backup, others }) {
+  const read = async (from, where) => {
+    try {
+      return await from();
+    } catch (e) {
+      if (e.code !== "keysUnreadable") throw e;
+      throw new JobError(
+        "keysUnreadable",
+        `AVADO could not read which validator keys are in ${where}. Nothing was restored, because the same key must never run twice. Ask AVADO support for help.`
+      );
+    }
+  };
+  if ((await read(installed, `${pkg.title || pkg.name} on this AVADO`)).size)
+    throw new JobError(
+      "hasKeys",
+      `${pkg.title || pkg.name} on this AVADO already has validator keys. Remove them in the app first, then restore.`
+    );
+  const backupKeys = await read(backup, "this backup");
+  if (!backupKeys.size) return 0;
+  for (const other of others) {
+    const theirs = await read(other.read, `${other.title || other.name} on this AVADO`);
+    const same = [...backupKeys].filter(k => theirs.has(k));
+    if (same.length)
+      throw new JobError(
+        "keysElsewhere",
+        `${same.length} of these validator keys ${same.length === 1 ? "is" : "are"} also in ${other.title ||
+          other.name} on this AVADO. Remove ${same.length === 1 ? "it" : "them"} there first: the same key must never run twice.`
+      );
+  }
+  return backupKeys.size;
 }
 
 function globRe(rootPrefix, glob) {
@@ -513,7 +615,18 @@ async function pubkeysInSnapshot(snap, itemRoot, keyGlobs) {
     if (n.struct_type !== "node" && n.message_type !== "node") continue;
     if (!res.some(re => re.test(n.path))) continue;
     for (const k of pubkeysInText(n.path)) keys.add(k);
-    if (n.type === "file" && /\.json$/i.test(n.path) && (n.size || 0) < 1024 * 1024) jsonFiles.push(n.path);
+    if (n.type === "file" && PRYSM_WALLET.test(n.path)) {
+      const files = [];
+      for (const f of [n.path, prysmPasswordPath(n.path)]) {
+        try {
+          files.push((await restic(["dump", snap, f])).stdout);
+        } catch (e) {
+          log(`could not read ${path.posix.basename(f)} in the backup: ${e.message}`);
+          throw unreadable();
+        }
+      }
+      for (const k of prysmPubkeys(...files)) keys.add(k);
+    } else if (n.type === "file" && /\.json$/i.test(n.path) && (n.size || 0) < 1024 * 1024) jsonFiles.push(n.path);
   }
   for (const f of jsonFiles.slice(0, 2000)) {
     const r = await restic(["dump", snap, f]);
@@ -736,27 +849,13 @@ async function opRestore(job) {
       continue;
     }
     try {
-      // Validator keys: never onto an app that already has keys, never keys
-      // that another app on this AVADO runs.
       for (const item of pkg.items.filter(i => i.validator)) {
-        const itemRoot = path.join(AVADO, pkg.name, item.name);
-        if (item.dst && pubkeysInDir(item.dst, item.keys).size)
-          throw new JobError(
-            "hasKeys",
-            `${pkg.title || pkg.name} on this AVADO already has validator keys. Remove them in the app first, then restore.`
-          );
-        const backupKeys = await pubkeysInSnapshot(snap.id, itemRoot, item.keys);
-        for (const other of job.otherValidators || []) {
-          const theirs = pubkeysInDir(other.src, other.keys);
-          const same = [...backupKeys].filter(k => theirs.has(k));
-          if (same.length)
-            throw new JobError(
-              "keysElsewhere",
-              `${same.length} of these validator keys ${same.length === 1 ? "is" : "are"} also in ${other.title ||
-                other.name} on this AVADO. Remove ${same.length === 1 ? "it" : "them"} there first: the same key must never run twice.`
-            );
-        }
-        res.validatorKeys = backupKeys.size;
+        res.validatorKeys = await checkValidatorKeys({
+          pkg,
+          installed: () => (item.dst ? pubkeysInDir(item.dst, item.keys) : new Set()),
+          backup: () => pubkeysInSnapshot(snap.id, path.join(AVADO, pkg.name, item.name), item.keys),
+          others: (job.otherValidators || []).map(o => ({ name: o.name, title: o.title, read: () => pubkeysInDir(o.src, o.keys) }))
+        });
       }
       for (const item of pkg.items) {
         if (item.name === "settings") continue;
@@ -854,4 +953,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { expand, entriesOf, pubkeysInText, globRe, safeRel, writeIndex, readIndex, README };
+module.exports = { JobError, expand, entriesOf, pubkeysInText, pubkeysInDir, checkValidatorKeys, globRe, safeRel, writeIndex, readIndex, README };
