@@ -56,6 +56,9 @@ describe("Util: package install / download", () => {
   const dockerComposeCreateSpy = sinon.spy();
   const docker = {
     load: dockerLoadSpy,
+    // Without these two the test asks the Docker of the computer it runs on
+    images: async () => "",
+    rmi: async () => "",
     compose: {
       up: dockerComposeUpSpy,
       create: dockerComposeCreateSpy
