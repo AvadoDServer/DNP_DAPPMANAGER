@@ -12,7 +12,7 @@ describe("index: the WAMP session", () => {
   };
   const tick = () => new Promise(resolve => setTimeout(resolve, 5));
 
-  let connection, eventBus, eventBusTag, calls, db, logs, logUserAction, sessions, oldListeners;
+  let connection, options, eventBus, eventBusTag, calls, db, logs, logUserAction, sessions, oldListeners;
 
   class Session {
     constructor() {
@@ -77,8 +77,9 @@ describe("index: the WAMP session", () => {
     proxyquire("../src/index", {
       ...watchers,
       autobahn: stub({
-        Connection: function() {
+        Connection: function(_options) {
           connection = this;
+          options = _options;
           this.open = sinon.stub();
         }
       }),
@@ -186,12 +187,36 @@ describe("index: the WAMP session", () => {
     expect(errors()).to.have.length(2);
   });
 
+  // The ADMIN tries again after 1.5 s, 2.3 s, 3.4 s... When it is back first,
+  // its question for the list of apps fails, and an open page shows no apps
+  it("tries again quickly and never gives up", () => {
+    const { Connection } = require("autobahn");
+    const library = new Connection({ ...options, url: "ws://localhost:1/ws" });
+    library._retry = true; // open() sets it
+    let time = 0, longest = 0;
+    for (let i = 0; i < 2000; i++) {
+      const { delay, will_retry } = library._autoreconnect_advance();
+      expect(will_retry).to.equal(true);
+      if (time < 5) expect(delay).to.be.below(1.2);
+      longest = Math.max(longest, delay);
+      time += delay;
+    }
+    expect(longest).to.be.at.most(30);
+    expect(time).to.be.above(2000 * 5); // and it does not end up in a busy loop
+  });
+
+  it("the log has one line for a closed connection, not one per try", () => {
+    connect();
+    for (let i = 0; i < 50; i++) connection.onclose("lost", { will_retry: true });
+    sinon.assert.calledOnce(logs.warn);
+  });
+
   describe("the client library stops trying", () => {
     let clock;
     beforeEach(() => (clock = sinon.useFakeTimers()));
     afterEach(() => clock.restore());
 
-    // It does after a goodbye of the router and after 15 tries
+    // It does after a goodbye of the router
     it("the connection is opened again", () => {
       connect();
       connection.open.resetHistory();

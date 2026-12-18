@@ -79,16 +79,29 @@ if (process.env.NODE_ENV === "development") {
 
 const url = params.autobahnUrl;
 const realm = params.autobahnRealm;
-const connection = new autobahn.Connection({ url, realm });
+// Seconds. After a restart of the router this process should be back before the
+// ADMIN, which asks for the list of apps only once, 1.5 seconds or more after
+// the connection closed. And it never gives up: without a connection nothing on
+// this AVADO can be managed
+const connection = new autobahn.Connection({
+  url,
+  realm,
+  initial_retry_delay: 0.2,
+  retry_delay_growth: 1.1,
+  max_retry_delay: 30,
+  max_retries: -1
+});
 
 // create identity for this node
 generateKeys();
 
 // The open session, null while there is none
 let session = null;
+let closeLogged = false;
 
 connection.onopen = (_session, details) => {
   session = _session;
+  closeLogged = false;
   logs.info(`Connected to WAMP
   url:     ${url}
   realm:   ${realm}
@@ -117,15 +130,17 @@ connection.onopen = (_session, details) => {
   });
 };
 
-// The client library stops trying after a goodbye of the router and after 15
-// tries; without a connection nothing on this AVADO can be managed
+// The client library stops trying after a goodbye of the router
 const REOPEN_AFTER = 5 * 1000;
 
 connection.onclose = (reason, details) => {
   session = null;
-  logs.warn(
-    `WAMP connection closed: ${reason} ${(details || {}).message || ""}`
-  );
+  // onclose also runs after each try that failed
+  if (!closeLogged)
+    logs.warn(
+      `WAMP connection closed: ${reason} ${(details || {}).message || ""}`
+    );
+  closeLogged = true;
   if (!(details || {}).will_retry) setTimeout(() => connection.open(), REOPEN_AFTER);
 };
 
